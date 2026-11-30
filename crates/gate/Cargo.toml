@@ -1,0 +1,25 @@
+[package]
+name = "gate"
+version = "0.1.0"
+description = "PC gateway between the tailnet and the local Cataly hub socket"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4.3"
+hex = "0.4.3"
+proto.workspace = true
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
+serde_json.workspace = true
+sha2 = "0.11.2"
+tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "macros", "time", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio-tungstenite = "0.30.0"

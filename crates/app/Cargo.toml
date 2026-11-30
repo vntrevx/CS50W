@@ -1,0 +1,18 @@
+[package]
+name = "app"
+version = "0.1.0"
+description = "Cataly mobile app (PWA first, Dioxus)"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dioxus = { version = "0.7.10", features = ["web"] }
+futures-util = "0.3.34"
+gloo-net = { version = "0.8.0", default-features = false, features = ["websocket"] }
+proto.workspace = true
+serde_json.workspace = true
+web-sys = { version = "0.3.107", features = ["Location", "Storage", "Window"] }
