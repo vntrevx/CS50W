@@ -24,7 +24,9 @@ dependencies = [
  "dioxus",
  "futures-util",
  "gloo-net 0.8.0",
+ "gloo-timers",
  "proto",
+ "serde",
  "serde_json",
  "web-sys",
 ]

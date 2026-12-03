@@ -1,7 +1,10 @@
-//! The WebSocket bridge the app talks to. It listens on loopback only; `tailscale serve` terminates
-//! HTTPS on the tailnet and proxies `/ws` here, adding the caller's `Tailscale-User-Login`. A
-//! connection must carry the owner's login and then present a pairing token before any hub traffic.
+//! The app's WebSocket bridge. Either a local browser talks to it directly or `tailscale serve`
+//! terminates HTTPS and supplies the owner's login. Both modes require a pairing token before
+//! any hub traffic.
 
+mod lead_watch;
+
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,56 +13,93 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::middleware;
+use axum::response::Response;
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
-use proto::gate::{Hello, UNPAIRED, Welcome};
-use proto::{MAX_LINE, Request, VERSION};
-use tokio::sync::mpsc;
+use proto::gate::{Hello, LEAD_STATUS, LEAD_WATCH, UNPAIRED, Welcome};
+use proto::{MAX_LINE, Reply, Request, VERSION};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
-use crate::{hub, pair};
+use crate::{access, hub, pair, web};
+use lead_watch::{LeadWatch, Subscription};
 
-/// Header `tailscale serve` sets to the caller's tailnet login.
-const LOGIN_HEADER: &str = "tailscale-user-login";
+pub enum Mode {
+    Local(PathBuf),
+    Tailnet {
+        owner: String,
+        web_dir: Option<PathBuf>,
+    },
+}
+
 /// Time a new connection has to present its token.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Hub requests one connection may have open at once (streams included).
 const MAX_IN_FLIGHT: usize = 32;
+/// Responses waiting for one browser, excluding the writer and one frame per in-flight relay.
+const RESPONSE_QUEUE: usize = 8;
+/// Disconnect when one frame cannot be flushed; this also cancels the connected hub relays.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Config {
-    /// The only tailnet login allowed in.
-    pub login: String,
     pub socket: PathBuf,
     pub tokens: PathBuf,
 }
 
-pub fn router(config: Arc<Config>) -> Router {
-    Router::new().route("/ws", get(upgrade)).with_state(config)
+struct Bridge {
+    config: Config,
+    lead_watch: Arc<LeadWatch>,
+}
+
+fn router(bound: SocketAddr, config: Config, mode: Mode) -> io::Result<Router> {
+    let bridge = Router::new()
+        .route("/ws", get(upgrade))
+        .with_state(Arc::new(Bridge {
+            config,
+            lead_watch: Arc::new(LeadWatch::new()),
+        }));
+    let app = match mode {
+        Mode::Local(dir) => bridge
+            .route_layer(middleware::from_fn(access::local_upgrade))
+            .merge(web::router(&dir)?)
+            .layer(middleware::from_fn_with_state(bound, access::local_host)),
+        Mode::Tailnet { owner, web_dir } => {
+            let bridge = bridge.route_layer(middleware::from_fn_with_state(
+                bound,
+                access::tailnet_upgrade,
+            ));
+            let app = match web_dir {
+                Some(dir) => bridge.merge(web::router(&dir)?),
+                None => bridge,
+            };
+            app.route_layer(middleware::from_fn_with_state(
+                Arc::<str>::from(owner),
+                access::tailnet_owner,
+            ))
+        }
+    };
+    Ok(app)
 }
 
 /// Serves until the listener fails.
-pub async fn run(listen: SocketAddr, config: Config) -> std::io::Result<()> {
+pub async fn run(listen: SocketAddr, config: Config, mode: Mode) -> io::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    axum::serve(listener, router(Arc::new(config))).await
+    let bound = listener.local_addr()?;
+    let socket = config.socket.display().to_string();
+    let tokens = config.tokens.display().to_string();
+    let app = router(bound, config, mode)?;
+    eprintln!("gate: listening on {bound}, hub {socket}, tokens {tokens}");
+    axum::serve(listener, app).await
 }
 
-async fn upgrade(
-    State(config): State<Arc<Config>>,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> Response {
-    let login = headers.get(LOGIN_HEADER).and_then(|v| v.to_str().ok());
-    if login != Some(config.login.as_str()) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
+async fn upgrade(State(bridge): State<Arc<Bridge>>, ws: WebSocketUpgrade) -> Response {
     ws.max_message_size(MAX_LINE)
-        .on_upgrade(move |socket| session(socket, config))
+        .on_upgrade(move |socket| session(socket, bridge))
 }
 
-async fn session(mut ws: WebSocket, config: Arc<Config>) {
-    if !hello(&mut ws, &config).await {
+async fn session(mut ws: WebSocket, bridge: Arc<Bridge>) {
+    if !hello(&mut ws, &bridge.config).await {
         let close = CloseFrame {
             code: UNPAIRED,
             reason: "unpaired".into(),
@@ -78,42 +118,96 @@ async fn session(mut ws: WebSocket, config: Arc<Config>) {
     }
 
     let (mut sink, mut incoming) = ws.split();
-    let (out, mut lines) = mpsc::unbounded_channel::<String>();
-    let writer = tokio::spawn(async move {
-        while let Some(line) = lines.recv().await {
-            if sink.send(Message::Text(line.into())).await.is_err() {
+    let (out, mut lines) = mpsc::channel::<String>(RESPONSE_QUEUE);
+    let (start, watch_id) = oneshot::channel::<u64>();
+    let mut start = Some(start);
+    let writer_bridge = Arc::clone(&bridge);
+    let writer = async move {
+        let registration = async {
+            match watch_id.await {
+                Ok(id) => id,
+                Err(_) => std::future::pending().await,
+            }
+        };
+        tokio::pin!(registration);
+        let mut subscription: Option<(u64, Subscription)> = None;
+        loop {
+            let line = tokio::select! {
+                next = lines.recv() => match next {
+                    Some(line) => line,
+                    None => break,
+                },
+                id = &mut registration, if subscription.is_none() => {
+                    let changes = writer_bridge
+                        .lead_watch
+                        .subscribe(&writer_bridge.config.socket)
+                        .await;
+                    subscription = Some((id, changes));
+                    continue;
+                },
+                item = async {
+                    let (id, changes) = subscription.as_mut()?;
+                    let changed = changes.next().await?;
+                    Some(serde_json::json!({"v": VERSION, "id": *id, "item": changed}).to_string())
+                }, if subscription.is_some() => match item {
+                    Some(line) => line,
+                    None => break,
+                },
+            };
+            if !matches!(
+                tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(line.into()))).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
-    });
+    };
     let mut in_flight = JoinSet::new();
-    while let Some(Ok(message)) = incoming.next().await {
-        let text = match message {
-            Message::Text(text) => text,
-            Message::Close(_) => break,
-            _ => continue,
-        };
-        while in_flight.try_join_next().is_some() {}
-        match Request::decode(&text) {
-            Ok(request) if in_flight.len() < MAX_IN_FLIGHT => {
-                in_flight.spawn(relay(config.socket.clone(), request, out.clone()));
-            }
-            Ok(request) => {
-                let _ = out.send(error_line(
-                    request.id,
-                    "busy",
-                    "too many requests in flight",
-                ));
-            }
-            Err(e) => {
-                let _ = out.send(error_line(0, "bad_request", &e.to_string()));
+    let reader = async {
+        while let Some(Ok(message)) = incoming.next().await {
+            let text = match message {
+                Message::Text(text) => text,
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            while in_flight.try_join_next().is_some() {}
+            let watching = start.is_none();
+            let error = match Request::decode(&text) {
+                Ok(request) if request.method == LEAD_WATCH => {
+                    if !no_params(&request.params) {
+                        error_line(request.id, "bad_request", "watch takes no params")
+                    } else if in_flight.len() == MAX_IN_FLIGHT {
+                        busy_line(request.id)
+                    } else if let Some(start_watch) = start.take() {
+                        if start_watch.send(request.id).is_err() {
+                            break;
+                        }
+                        continue;
+                    } else {
+                        error_line(request.id, "duplicate_watch", "already watching Lead")
+                    }
+                }
+                Ok(request) if in_flight.len() + usize::from(watching) < MAX_IN_FLIGHT => {
+                    if request.method == "lead.send" {
+                        bridge.lead_watch.lead_sent().await;
+                    }
+                    in_flight.spawn(relay(bridge.config.socket.clone(), request, out.clone()));
+                    continue;
+                }
+                Ok(request) => busy_line(request.id),
+                Err(e) => error_line(0, "bad_request", &e.to_string()),
+            };
+            if out.send(error).await.is_err() {
+                break;
             }
         }
+    };
+    // Both halves belong to this session. Losing either one cancels the other and its hub streams.
+    tokio::select! {
+        () = writer => {}
+        () = reader => {}
     }
-    // The phone is gone: end its streams, then let the writer drain and stop.
     in_flight.shutdown().await;
-    drop(out);
-    let _ = writer.await;
 }
 
 /// Reads the first message and checks its token.
@@ -134,15 +228,51 @@ async fn hello(ws: &mut WebSocket, config: &Config) -> bool {
     }
 }
 
-/// Runs one request against the hub and forwards every hub line for it.
-async fn relay(socket: PathBuf, request: Request, out: mpsc::UnboundedSender<String>) {
-    let result = hub::exchange(&socket, &request, |line, _| {
-        let _ = out.send(line.to_owned());
-    })
+/// Runs one request against the hub, projecting only the gate-local status method.
+async fn relay(socket: PathBuf, request: Request, out: mpsc::Sender<String>) {
+    if request.method == LEAD_STATUS {
+        let id = request.id;
+        let line = if !no_params(&request.params) {
+            error_line(id, "bad_request", "status takes no params")
+        } else {
+            match hub::lead_status(&socket, id).await {
+                Ok(status) => status
+                    .encode_response(id)
+                    .unwrap_or_else(|e| error_line(id, "gate", &e.to_string())),
+                Err(hub::CallError::Hub(e)) => error_line(id, &e.code, &e.message),
+                Err(e) => error_line(id, "gate", &e.to_string()),
+            }
+        };
+        let _ = out.send(line).await;
+        return;
+    }
+
+    let result = async {
+        let mut lines = hub::connect(&socket, &request).await?;
+        loop {
+            let (line, response) = lines.next_response(request.id).await?;
+            let terminal = !matches!(response.reply, Reply::Item(_));
+            drop(response);
+            // If the queue is full, leave the remaining stream on the hub socket.
+            if out.send(line).await.is_err() || terminal {
+                return Ok::<(), hub::CallError>(());
+            }
+        }
+    }
     .await;
     if let Err(e) = result {
-        let _ = out.send(error_line(request.id, "gate", &e.to_string()));
+        let _ = out
+            .send(error_line(request.id, "gate", &e.to_string()))
+            .await;
     }
+}
+
+fn no_params(params: &serde_json::Value) -> bool {
+    params.is_null() || params.as_object().is_some_and(serde_json::Map::is_empty)
+}
+
+fn busy_line(id: u64) -> String {
+    error_line(id, "busy", "too many requests in flight")
 }
 
 fn error_line(id: u64, code: &str, message: &str) -> String {
@@ -151,165 +281,4 @@ fn error_line(id: u64, code: &str, message: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use proto::{Reply, Response as HubResponse};
-    use std::error::Error;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixListener;
-    use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
-
-    type TestResult = Result<(), Box<dyn Error>>;
-    const OWNER: &str = "owner@example.com";
-
-    /// A hub that answers every request with one stream item and then `ok`.
-    fn fake_hub(listener: UnixListener) {
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let (read, mut write) = stream.into_split();
-                    let mut lines = BufReader::new(read).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let Ok(request) = Request::decode(&line) else {
-                            return;
-                        };
-                        let id = request.id;
-                        let reply = format!(
-                            "{{\"v\":1,\"id\":{id},\"item\":\"{}\"}}\n{{\"v\":1,\"id\":{id},\"ok\":{{\"method\":\"{}\"}}}}\n",
-                            request.method, request.method
-                        );
-                        if write.write_all(reply.as_bytes()).await.is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-    }
-
-    struct Harness {
-        _dir: tempfile::TempDir,
-        url: String,
-        token: String,
-    }
-
-    async fn harness() -> Result<Harness, Box<dyn Error>> {
-        let dir = tempfile::tempdir()?;
-        let socket = dir.path().join("hub.sock");
-        fake_hub(UnixListener::bind(&socket)?);
-        let tokens = dir.path().join("tokens");
-        let token = pair::issue(&tokens)?;
-        let config = Arc::new(Config {
-            login: OWNER.into(),
-            socket,
-            tokens,
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("ws://{}/ws", listener.local_addr()?);
-        tokio::spawn(async move { axum::serve(listener, router(config)).await });
-        Ok(Harness {
-            _dir: dir,
-            url,
-            token,
-        })
-    }
-
-    async fn connect(
-        url: &str,
-        login: &'static str,
-    ) -> Result<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-        tungstenite::Error,
-    > {
-        let mut request = url.into_client_request()?;
-        request
-            .headers_mut()
-            .insert(LOGIN_HEADER, axum::http::HeaderValue::from_static(login));
-        Ok(tokio_tungstenite::connect_async(request).await?.0)
-    }
-
-    async fn next_text<S>(ws: &mut S) -> Result<String, Box<dyn Error>>
-    where
-        S: futures_util::Stream<Item = Result<tungstenite::Message, tungstenite::Error>> + Unpin,
-    {
-        loop {
-            match tokio::time::timeout(Duration::from_secs(5), ws.next()).await? {
-                Some(Ok(tungstenite::Message::Text(text))) => return Ok(text.to_string()),
-                Some(Ok(tungstenite::Message::Close(frame))) => {
-                    return Err(format!("closed: {frame:?}").into());
-                }
-                Some(Ok(_)) => {}
-                Some(Err(e)) => return Err(e.into()),
-                None => return Err("stream ended".into()),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn paired_owner_reaches_the_hub_with_its_own_ids() -> TestResult {
-        let h = harness().await?;
-        let mut ws = connect(&h.url, OWNER).await?;
-        let hello = serde_json::to_string(&Hello {
-            token: h.token.clone(),
-        })?;
-        ws.send(tungstenite::Message::Text(hello.into())).await?;
-        let welcome: Welcome = serde_json::from_str(&next_text(&mut ws).await?)?;
-        assert_eq!(welcome.gate, env!("CARGO_PKG_VERSION"));
-
-        let line = Request::new(42, "status", serde_json::json!({})).encode()?;
-        ws.send(tungstenite::Message::Text(line.into())).await?;
-        let item = HubResponse::decode(&next_text(&mut ws).await?)?;
-        assert_eq!(
-            item,
-            HubResponse {
-                id: 42,
-                reply: Reply::Item("status".into())
-            }
-        );
-        let ok = HubResponse::decode(&next_text(&mut ws).await?)?;
-        assert_eq!(
-            ok,
-            HubResponse {
-                id: 42,
-                reply: Reply::Ok(serde_json::json!({"method": "status"}))
-            }
-        );
-
-        ws.send(tungstenite::Message::Text("not json".into()))
-            .await?;
-        let bad = HubResponse::decode(&next_text(&mut ws).await?)?;
-        assert!(matches!(bad.reply, Reply::Err(ref e) if e.code == "bad_request"));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn other_logins_are_refused_before_upgrade() -> TestResult {
-        let h = harness().await?;
-        match connect(&h.url, "someone@else.com").await {
-            Err(tungstenite::Error::Http(response)) => {
-                assert_eq!(response.status(), StatusCode::FORBIDDEN);
-                Ok(())
-            }
-            other => Err(format!("expected 403, got {other:?}").into()),
-        }
-    }
-
-    #[tokio::test]
-    async fn unknown_tokens_are_closed_unpaired() -> TestResult {
-        let h = harness().await?;
-        let mut ws = connect(&h.url, OWNER).await?;
-        let hello = serde_json::to_string(&Hello {
-            token: "guess".into(),
-        })?;
-        ws.send(tungstenite::Message::Text(hello.into())).await?;
-        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await? {
-            Some(Ok(tungstenite::Message::Close(Some(frame)))) => {
-                assert_eq!(u16::from(frame.code), UNPAIRED);
-                Ok(())
-            }
-            other => Err(format!("expected close {UNPAIRED}, got {other:?}").into()),
-        }
-    }
-}
+mod tests;

@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod lead;
+
 /// Control protocol major this crate speaks.
 pub const VERSION: u32 = 1;
 /// Longest line either side sends, in bytes.
@@ -72,6 +74,12 @@ pub mod gate {
     /// WebSocket close code for a missing or unknown pairing token.
     pub const UNPAIRED: u16 = 4401;
 
+    /// Gate-local stream: a `true` item means the Lead changed; `false` is a heartbeat.
+    pub const LEAD_WATCH: &str = "web.lead.watch";
+
+    /// Gate-local request for a compact browser view of the Lead.
+    pub const LEAD_STATUS: &str = "web.lead.status";
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Hello {
         pub token: String,
@@ -108,15 +116,12 @@ pub struct Response {
 }
 
 #[derive(Deserialize)]
-struct Wire {
+struct Wire<T, I> {
     v: u32,
     id: u64,
-    #[serde(default)]
-    ok: Option<Value>,
-    #[serde(default)]
+    ok: Option<T>,
     err: Option<ErrorBody>,
-    #[serde(default)]
-    item: Option<Value>,
+    item: Option<I>,
 }
 
 impl Response {
@@ -126,14 +131,7 @@ impl Response {
     /// On an oversized line, bad JSON, another protocol major, or a line with none or several of
     /// `ok`, `err` and `item`.
     pub fn decode(line: &str) -> Result<Self, ProtoError> {
-        if line.len() > MAX_LINE {
-            return Err(ProtoError::TooLong(line.len()));
-        }
-        let wire: Wire = serde_json::from_str(line.trim_end_matches(['\r', '\n']))
-            .map_err(|e| ProtoError::Json(e.to_string()))?;
-        if wire.v != VERSION {
-            return Err(ProtoError::Version(wire.v));
-        }
+        let wire = Wire::decode(line)?;
         let reply = match (wire.ok, wire.err, wire.item) {
             (Some(ok), None, None) => Reply::Ok(ok),
             (None, Some(err), None) => Reply::Err(err),
@@ -141,6 +139,20 @@ impl Response {
             _ => return Err(ProtoError::Shape),
         };
         Ok(Self { id: wire.id, reply })
+    }
+}
+
+impl<T: serde::de::DeserializeOwned, I: serde::de::DeserializeOwned> Wire<T, I> {
+    fn decode(line: &str) -> Result<Self, ProtoError> {
+        if line.len() > MAX_LINE {
+            return Err(ProtoError::TooLong(line.len()));
+        }
+        let wire: Self = serde_json::from_str(line.trim_end_matches(['\r', '\n']))
+            .map_err(|e| ProtoError::Json(e.to_string()))?;
+        if wire.v != VERSION {
+            return Err(ProtoError::Version(wire.v));
+        }
+        Ok(wire)
     }
 }
 

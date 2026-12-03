@@ -15,10 +15,10 @@ futures-util = { version = "0.3.34", default-features = false, features = ["sink
 getrandom = "0.4.3"
 hex = "0.4.3"
 proto.workspace = true
-rustix = { version = "1", default-features = false, features = ["std", "process"] }
+rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 serde_json.workspace = true
 sha2 = "0.11.2"
-tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "macros", "time", "sync"] }
+tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "macros", "time", "sync", "fs"] }
 
 [dev-dependencies]
 tempfile = "3"

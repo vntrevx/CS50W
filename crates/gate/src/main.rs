@@ -1,18 +1,22 @@
-//! `gate`: the PC side of the Cataly mobile app. It bridges the app's WebSocket (reached over the
-//! tailnet through `tailscale serve`) to the local Cataly hub control socket.
+//! `gate` bridges the app's WebSocket to the local Cataly hub socket, either on this machine
+//! or through `tailscale serve`.
 
+mod access;
 mod hub;
 mod pair;
 mod serve;
+mod web;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
-  gate status                                  print the hub status
-  gate pair                                    issue a pairing token for one phone
-  gate serve --login LOGIN [--listen ADDR]     bridge the app to the hub (ADDR defaults to 127.0.0.1:7778)";
+  gate status                                             print the hub status
+  gate pair                                               issue a pairing token
+  gate serve --login LOGIN [--web-dir DIR] [--listen ADDR] serve through tailscale serve
+  gate serve --local --web-dir DIR [--listen ADDR]         serve the web app and bridge it locally
+  ADDR defaults to 127.0.0.1:7778";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -22,7 +26,7 @@ async fn main() -> ExitCode {
         ["status"] => status().await,
         ["pair"] => issue_token(),
         ["serve", rest @ ..] => match serve_args(rest) {
-            Ok((listen, login)) => serve(listen, login).await,
+            Ok((listen, mode)) => serve(listen, mode).await,
             Err(e) => fail(&format!("{e}\n{USAGE}"), 2),
         },
         _ => fail(USAGE, 2),
@@ -68,45 +72,95 @@ fn issue_token() -> ExitCode {
     }
 }
 
-fn serve_args(rest: &[&str]) -> Result<(SocketAddr, String), String> {
+fn serve_args(rest: &[&str]) -> Result<(SocketAddr, serve::Mode), String> {
     let mut listen = SocketAddr::from(([127, 0, 0, 1], 7778));
+    let mut local = false;
     let mut login = None;
-    let mut it = rest.iter();
+    let mut web_dir = None;
+    let mut it = rest.iter().copied();
     while let Some(flag) = it.next() {
-        let value = it.next().ok_or(format!("{flag} needs a value"))?;
-        match *flag {
+        match flag {
+            "--local" => local = true,
             "--listen" => {
+                let value = it.next().ok_or("--listen needs an address")?;
                 listen = value
                     .parse()
                     .map_err(|e| format!("--listen {value}: {e}"))?;
             }
-            "--login" => login = Some((*value).to_owned()),
+            "--login" => {
+                let value = it.next().ok_or("--login needs a login")?;
+                if value.is_empty() || value.starts_with("--") {
+                    return Err("--login needs a login".into());
+                }
+                login = Some(value.to_owned());
+            }
+            "--web-dir" => {
+                let value = it.next().ok_or("--web-dir needs a directory")?;
+                if value.is_empty() || value.starts_with("--") {
+                    return Err("--web-dir needs a directory".into());
+                }
+                web_dir = Some(PathBuf::from(value));
+            }
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
-    // The login header is only trustworthy when `tailscale serve` is the one connecting.
+    // The local app is not exposed to the network, and Tailnet mode trusts its local proxy.
     if !listen.ip().is_loopback() {
         return Err(format!("--listen {listen}: must be a loopback address"));
     }
-    Ok((listen, login.ok_or("--login is required")?))
+    let mode = match (local, login, web_dir) {
+        (true, Some(_), _) => return Err("--local and --login are mutually exclusive".into()),
+        (true, None, Some(dir)) => serve::Mode::Local(dir),
+        (true, None, None) => return Err("--local requires --web-dir".into()),
+        (false, Some(owner), web_dir) => serve::Mode::Tailnet { owner, web_dir },
+        (false, None, _) => return Err("either --login or --local is required".into()),
+    };
+    Ok((listen, mode))
 }
 
-async fn serve(listen: SocketAddr, login: String) -> ExitCode {
+async fn serve(listen: SocketAddr, mode: serve::Mode) -> ExitCode {
     let Some(tokens) = pair::tokens_path(|key| std::env::var_os(key)) else {
         return fail("HOME is not set", 1);
     };
     let config = serve::Config {
-        login,
         socket: socket(),
         tokens,
     };
-    eprintln!(
-        "gate: listening on {listen}, hub {}, tokens {}",
-        config.socket.display(),
-        config.tokens.display()
-    );
-    match serve::run(listen, config).await {
+    match serve::run(listen, config, mode).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(&format!("{listen}: {e}"), 1),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn serve_requires_one_mode_and_a_loopback_listener() -> Result<(), String> {
+    for args in [
+        &[][..],
+        &["--local"],
+        &["--web-dir", "public"],
+        &["--local", "--web-dir", "public", "--login", "owner"],
+        &["--local", "--web-dir", "public", "--listen", "0.0.0.0:7778"],
+        &["--login", "owner", "--listen", "[::]:7778"],
+    ] {
+        assert!(serve_args(args).is_err(), "{args:?}");
+    }
+
+    let (listen, mode) = serve_args(&["--local", "--web-dir", "public"])?;
+    assert_eq!(listen, SocketAddr::from(([127, 0, 0, 1], 7778)));
+    assert!(
+        matches!(&mode, serve::Mode::Local(dir) if dir.as_path() == std::path::Path::new("public"))
+    );
+    let (listen, mode) = serve_args(&["--listen", "[::1]:8000", "--login", "owner"])?;
+    assert_eq!(
+        listen,
+        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8000))
+    );
+    assert!(matches!(&mode, serve::Mode::Tailnet { owner, web_dir: None } if owner == "owner"));
+    let (_, mode) = serve_args(&["--login", "owner", "--web-dir", "public"])?;
+    assert!(
+        matches!(&mode, serve::Mode::Tailnet { owner, web_dir: Some(dir) }
+            if owner == "owner" && dir.as_path() == std::path::Path::new("public"))
+    );
+    Ok(())
 }
