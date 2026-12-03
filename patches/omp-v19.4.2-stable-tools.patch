@@ -1,0 +1,179 @@
+diff --git a/packages/agent/src/agent-loop.ts b/packages/agent/src/agent-loop.ts
+index cc2c06b..d63683f 100644
+--- a/packages/agent/src/agent-loop.ts
++++ b/packages/agent/src/agent-loop.ts
+@@ -1128,7 +1128,12 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
+ 			doInjectIntent ? memoizedInjectIntentIntoSchema(wire, intentMode, intentDescription) : wire
+ 		) as TSchema;
+ 		const description = t.description ?? "";
+-		const examplesBlock = renderToolExamples({ ...t, parameters }, doInjectIntent ? INTENT_FIELD : undefined);
++		// Only the fields the renderer reads: spreading `t` would run every getter of a live
++		// (proxied) tool, re-rendering its description a second time on every request.
++		const examplesBlock = renderToolExamples(
++			{ name: t.name, description, parameters, examples: t.examples },
++			doInjectIntent ? INTENT_FIELD : undefined,
++		);
+ 		const finalDescription = examplesBlock ? `${description}\n\n${examplesBlock}` : description;
+ 		return toolSpec(
+ 			t,
+diff --git a/packages/coding-agent/src/edit/index.ts b/packages/coding-agent/src/edit/index.ts
+index 910e889..dbf4d69 100644
+--- a/packages/coding-agent/src/edit/index.ts
++++ b/packages/coding-agent/src/edit/index.ts
+@@ -529,6 +529,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
+ 	readonly #editMode?: EditMode;
+ 	readonly #deferredDiagnostics: DeferredDiagnostics;
+ 	readonly #sessions = new Map<string, OpenEditSession>();
++	#customFormat?: { syntax: "lark"; definition: string };
+ 
+ 	constructor(
+ 		private readonly session: ToolSession,
+@@ -577,10 +578,13 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
+ 		return undefined;
+ 	}
+ 
++	/** One object per grammar: the wire-prefix key compares `customFormat` by reference. */
+ 	get customFormat(): { syntax: "lark"; definition: string } | undefined {
+ 		if (this.#magic) return MAGIC_EDIT_GRAMMAR;
+ 		const definition = editGrammar(this.mode);
+-		return definition === null ? undefined : { syntax: "lark", definition };
++		if (definition === null) return undefined;
++		if (this.#customFormat?.definition !== definition) this.#customFormat = { syntax: "lark", definition };
++		return this.#customFormat;
+ 	}
+ 
+ 	get customWireName(): string | undefined {
+diff --git a/packages/coding-agent/src/extensibility/tool-proxy.ts b/packages/coding-agent/src/extensibility/tool-proxy.ts
+index c198c7f..bed78f0 100644
+--- a/packages/coding-agent/src/extensibility/tool-proxy.ts
++++ b/packages/coding-agent/src/extensibility/tool-proxy.ts
+@@ -13,18 +13,26 @@ export function applyToolProxy<TTool extends object>(tool: TTool, wrapper: objec
+ 				continue;
+ 			}
+ 			visited.add(key);
++			// The forwarded value for the last source function read, so a method keeps one identity
++			// across reads: wire-prefix keys compare `intent` by reference, and a fresh `bind()` on
++			// every read made each request miss the stable-prefix fast path. A replaced source
++			// function is forwarded anew.
++			let source: unknown;
++			let forwarded: unknown;
+ 			Object.defineProperty(wrapper, key, {
+ 				get() {
+ 					const value = (tool as Record<PropertyKey, unknown>)[key];
+ 					if (typeof value !== "function") return value;
++					if (value === source) return forwarded;
+ 					// Callable schema values (ArkType `Type`, e.g. the `parameters` schema)
+ 					// must pass through untouched: `bind()` returns a bare bound function
+ 					// that drops the schema surface (`toJsonSchema`/`assert`/own keys), so a
+ 					// bound schema later stringifies to `undefined` and poisons wire-schema
+ 					// and token accounting. Only genuine methods are bound so `this` is
+ 					// preserved through the wrapper.
+-					if (isArkSchema(value) || typeof value.bind !== "function") return value;
+-					return value.bind(tool);
++					forwarded = isArkSchema(value) || typeof value.bind !== "function" ? value : value.bind(tool);
++					source = value;
++					return forwarded;
+ 				},
+ 				enumerable: true,
+ 				configurable: true,
+diff --git a/packages/coding-agent/src/tools/eval.ts b/packages/coding-agent/src/tools/eval.ts
+index fca303d..883bbcc 100644
+--- a/packages/coding-agent/src/tools/eval.ts
++++ b/packages/coding-agent/src/tools/eval.ts
+@@ -295,9 +295,15 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
+ 			call: { language: "py", code: '%load "scripts/my setup.py"' },
+ 		},
+ 	];
++	/** One array per enabled-language set: the wire-prefix key compares `examples` by reference. */
+ 	get examples(): readonly ToolExample<typeof evalSchema.infer>[] {
+-		const langs = new Set(this.#enabledLanguages());
+-		return EvalTool.#examples.filter(ex => "call" in ex && langs.has(ex.call.language));
++		const langs = this.#enabledLanguages();
++		const key = langs.join(",");
++		if (this.#examplesKey !== key || !this.#cachedExamples) {
++			this.#cachedExamples = EvalTool.#examples.filter(ex => "call" in ex && langs.includes(ex.call.language));
++			this.#examplesKey = key;
++		}
++		return this.#cachedExamples;
+ 	}
+ 
+ 	/** Session-scoped schema advertising only the enabled runtimes and the configured timeout ceiling. */
+@@ -320,6 +326,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
+ 	readonly #proxyExecutor?: EvalProxyExecutor;
+ 	#paramsKey?: string;
+ 	#cachedParams?: typeof evalSchema;
++	#examplesKey?: string;
++	#cachedExamples?: readonly ToolExample<typeof evalSchema.infer>[];
+ 	readonly #environmentModes: Partial<Record<EvalLanguage, "managed" | "project">> = {};
+ 
+ 	/**
+diff --git a/packages/coding-agent/test/extensibility/tool-proxy.test.ts b/packages/coding-agent/test/extensibility/tool-proxy.test.ts
+index 92e0d13..b34ae1f 100644
+--- a/packages/coding-agent/test/extensibility/tool-proxy.test.ts
++++ b/packages/coding-agent/test/extensibility/tool-proxy.test.ts
+@@ -1,7 +1,13 @@
+ import { describe, expect, it } from "bun:test";
++import * as os from "node:os";
+ import { type } from "@oh-my-pi/omptype";
++import { StablePrefix } from "@oh-my-pi/pi-agent-core/append-only-context";
++import type { AgentTool } from "@oh-my-pi/pi-agent-core/types";
+ import { isArkSchema } from "@oh-my-pi/pi-ai/utils/schema";
++import { EditTool } from "../../src/edit";
+ import { applyToolProxy } from "../../src/extensibility/tool-proxy";
++import { EvalTool } from "../../src/tools/eval";
++import { toolSession } from "../helpers/Ucodingagen27";
+ 
+ class DemoTool {
+ 	name = "demo";
+@@ -42,4 +48,51 @@ describe("applyToolProxy", () => {
+ 		expect(wrapper.parameters).toBe(schema);
+ 		expect(isArkSchema(wrapper.parameters)).toBe(true);
+ 	});
++
++	it("forwards one bound method per source function and rebinds a replaced one", async () => {
++		const inner = new DemoTool();
++		const wrapper = proxy(inner);
++		const execute = wrapper.execute;
++		expect(wrapper.execute).toBe(execute);
++		Object.assign(inner, {
++			async execute(this: DemoTool) {
++				return `${this.name}!`;
++			},
++		});
++		expect(wrapper.execute).not.toBe(execute);
++		await expect((wrapper.execute as () => Promise<string>)()).resolves.toBe("demo!");
++	});
++
++	// Each request keys its stable prefix on the wrapped tools; a key that changed on every read
++	// (a fresh bound `intent`, examples array or grammar object) re-normalized every tool per request.
++	it("keeps wrapped eval and edit tools on the stable-prefix fast path", () => {
++		let renders = 0;
++		class CountingEvalTool extends EvalTool {
++			override get description(): string {
++				renders++;
++				return super.description;
++			}
++		}
++		class CountingEditTool extends EditTool {
++			override get description(): string {
++				renders++;
++				return super.description;
++			}
++		}
++		const tools = [
++			proxy(new CountingEvalTool(null)),
++			proxy(new CountingEditTool(toolSession(os.tmpdir()), "hashline")),
++		] as unknown as AgentTool[];
++		const context = { systemPrompt: ["stable"], messages: [], tools };
++		const options = { intentTracing: true };
++		const prefix = new StablePrefix();
++		expect(prefix.build(context, options)).toBe(true);
++		const snapshot = prefix.toContext().tools;
++		expect(snapshot[1]?.customFormat?.syntax).toBe("lark");
++		renders = 0;
++		expect(prefix.build(context, options)).toBe(false);
++		// One read per tool for the key; a miss renders each again while re-normalizing.
++		expect(renders).toBe(tools.length);
++		expect(prefix.toContext().tools).toBe(snapshot);
++	});
+ });

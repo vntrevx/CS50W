@@ -3,6 +3,7 @@
 //! `{v, id, ok}` or `{v, id, err: {code, message}}`, and streams send `{v, id, item}` lines.
 //! Fields only get added within a major, so unknown fields are ignored.
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -101,18 +102,18 @@ pub struct ErrorBody {
 
 /// What one hub line carries for a request.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Reply {
+pub enum Reply<I = Value> {
     Ok(Value),
     Err(ErrorBody),
     /// One item of a stream (`events.follow`, `session.follow`).
-    Item(Value),
+    Item(I),
 }
 
 /// One decoded hub line.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Response {
+pub struct Response<I = Value> {
     pub id: u64,
-    pub reply: Reply,
+    pub reply: Reply<I>,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +132,31 @@ impl Response {
     /// On an oversized line, bad JSON, another protocol major, or a line with none or several of
     /// `ok`, `err` and `item`.
     pub fn decode(line: &str) -> Result<Self, ProtoError> {
+        Self::decode_with_item(line)
+    }
+
+    /// Returns a hub line's request ID and whether it ends that request (`ok` or `err`). The
+    /// line is checked as [`Response::decode`] checks it, without building its `ok` or `item`.
+    ///
+    /// # Errors
+    /// The same size, JSON, version and shape errors as [`Response::decode`].
+    pub fn decode_end(line: &str) -> Result<(u64, bool), ProtoError> {
+        let wire = Wire::<IgnoredAny, IgnoredAny>::decode(line)?;
+        match (wire.ok, wire.err, wire.item) {
+            (Some(_), None, None) | (None, Some(_), None) => Ok((wire.id, true)),
+            (None, None, Some(_)) => Ok((wire.id, false)),
+            _ => Err(ProtoError::Shape),
+        }
+    }
+}
+
+impl<I: serde::de::DeserializeOwned> Response<I> {
+    /// Decodes a stream item directly into its consumer type; unary replies retain their JSON body.
+    ///
+    /// # Errors
+    /// Returns the same envelope, size and version errors as [`Response::decode`], and a JSON
+    /// error when the item does not match the requested type.
+    pub fn decode_with_item(line: &str) -> Result<Self, ProtoError> {
         let wire = Wire::decode(line)?;
         let reply = match (wire.ok, wire.err, wire.item) {
             (Some(ok), None, None) => Reply::Ok(ok),
@@ -234,6 +260,24 @@ mod tests {
             Response::decode(r#"{"v":1,"id":1,"ok":1,"item":2}"#),
             Err(ProtoError::Shape)
         );
+    }
+
+    #[test]
+    fn decode_end_checks_lines_like_decode() {
+        for line in [
+            r#"{"v":1,"id":1,"ok":{"pid":3}}"#,
+            r#"{"v":1,"id":2,"err":{"code":"busy","message":"later"}}"#,
+            r#"{"v":1,"id":3,"item":[1]}"#,
+            r#"{"v":1,"id":4,"ok":null,"item":2}"#,
+            r#"{"v":1,"id":5,"err":{"code":"busy"}}"#,
+            r#"{"v":2,"id":6,"ok":1}"#,
+            r#"{"v":1,"id":7}"#,
+            r#"{"v":1,"id":8,"ok":1,"item":2}"#,
+            r#"{"v":1,"id":9,"item":[1}"#,
+        ] {
+            let full = Response::decode(line).map(|r| (r.id, !matches!(r.reply, Reply::Item(_))));
+            assert_eq!(Response::decode_end(line), full, "{line}");
+        }
     }
 
     #[test]

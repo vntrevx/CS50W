@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize, de::IgnoredAny};
 
 use crate::{ErrorBody, ProtoError, VERSION, Wire};
 
+/// The owner-only Cataly hub stream for Lead status and numbered session events.
+pub const EVENTS_FOLLOW: &str = "lead.events.follow";
+
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct StatusView {
     pub phase: Phase,

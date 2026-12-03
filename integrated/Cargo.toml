@@ -1,0 +1,27 @@
+[package]
+name = "cataly-web"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# Build independently so the standalone gate and wasm app do not need a hub checkout.
+[workspace]
+exclude = ["upstream"]
+
+[features]
+# Preserve voice when replacing an existing voice-enabled hub; web-only builds stay lean.
+voice = ["cataly/voice"]
+
+[dependencies]
+cataly = { path = "upstream" }
+gate = { path = "../crates/gate" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = "symbols"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1

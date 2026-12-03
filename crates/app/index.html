@@ -4,8 +4,58 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title></title>
+  <link rel="stylesheet" href="/workspace.css">
 </head>
 <body>
-  <div id="main"></div>
+  <div id="main">
+    <div class="shell">
+      <aside class="rail" aria-label="작업공간">
+        <div class="brand"><span class="mark" aria-hidden="true">C</span><span>Cataly</span></div>
+        <p class="workspace-label">내 작업공간</p>
+        <p class="workspace-note">이 브라우저에서 내 컴퓨터로</p>
+      </aside>
+      <main class="main" id="workspace">
+        <header class="topbar">
+          <span class="topbar-title">Lead 대화</span>
+          <div class="topbar-tools" id="topbar-tools">
+            <span class="connection" id="connection" role="status">연결 확인 중</span>
+            <button class="action secondary" id="reconnect" type="button" hidden>다시 연결</button>
+            <button class="action secondary" id="forget" type="button" hidden>이 브라우저 연결 해제</button>
+          </div>
+        </header>
+        <section class="conversation" aria-label="대화 내역" tabindex="0">
+          <h1 class="visually-hidden">Lead 대화</h1>
+          <ol class="content transcript" id="transcript" role="list" aria-label="Lead 메시지" aria-live="polite"></ol>
+          <div class="content empty" id="empty">
+            <p class="hero-label">Cataly 작업공간</p>
+            <h1 class="hero-title">무엇을 함께 할까요?</h1>
+            <p class="hero-copy">이곳에서 요청을 보내면 내 컴퓨터의 OMP 세션이 작업을 이어갑니다.</p>
+            <form class="pair-panel" id="pair" hidden>
+              <h2>이 브라우저 연결</h2>
+              <p>Cataly가 실행되는 컴퓨터에서 <code>gate pair</code>를 실행해 연결 코드를 받으세요.</p>
+              <div class="pair-fields">
+                <label class="field">연결 코드
+                  <input class="token" id="token" type="password" autocomplete="off" spellcheck="false" required readonly>
+                </label>
+                <button class="action" id="pair-submit" type="submit" disabled>연결하기</button>
+              </div>
+              <p class="notice" id="notice" role="alert" hidden></p>
+            </form>
+          </div>
+        </section>
+        <footer class="footer" id="footer" hidden>
+          <div class="content" id="footer-content">
+            <form class="composer" id="composer">
+              <label class="field">요청
+                <textarea class="draft" id="draft" rows="2" placeholder="어떤 작업을 맡길까요?" aria-describedby="send-help" maxlength="16000"></textarea>
+              </label>
+              <button class="action" id="send" type="submit" disabled>보내기</button>
+            </form>
+            <p class="help" id="send-help" role="status"><span id="hint"></span><span class="model-label" id="model"></span></p>
+          </div>
+        </footer>
+      </main>
+    </div>
+  </div>
 </body>
 </html>

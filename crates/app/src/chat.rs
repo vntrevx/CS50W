@@ -1,6 +1,7 @@
 //! Lead RPC payloads and the browser's view of one Lead session.
 
-use super::{ChatMessage, LeadState, Role, Workspace};
+use super::{LeadState, Workspace};
+use crate::transcript::{ChatMessage, Role};
 use proto::gate::LEAD_STATUS;
 use proto::lead::{Phase, SessionKey, SessionState, StatusView};
 use serde::Deserialize;
@@ -48,10 +49,71 @@ impl Read {
     }
 }
 
+pub(super) enum FollowItem {
+    Legacy(bool),
+    Update {
+        status: StatusView,
+        page: EventPage,
+        // Boxed: every stream item, heartbeats included, is sized by this variant.
+        draft: Option<Box<Draft>>,
+    },
+    Heartbeat {
+        heartbeat: bool,
+    },
+}
+
+// Dispatch by JSON token; untagged derive buffers the entire page before trying variants.
+impl<'de> Deserialize<'de> for FollowItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ItemVisitor;
+        impl<'de> serde::de::Visitor<'de> for ItemVisitor {
+            type Value = FollowItem;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Lead status/page, heartbeat, or legacy change flag")
+            }
+            fn visit_bool<E: serde::de::Error>(self, changed: bool) -> Result<FollowItem, E> {
+                Ok(FollowItem::Legacy(changed))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<FollowItem, A::Error> {
+                #[derive(Deserialize)]
+                struct Fields {
+                    status: Option<StatusView>,
+                    page: Option<EventPage>,
+                    draft: Option<Box<Draft>>,
+                    heartbeat: Option<bool>,
+                }
+                let fields =
+                    Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                match (fields.status, fields.page, fields.heartbeat) {
+                    (Some(status), Some(page), _) => Ok(FollowItem::Update {
+                        status,
+                        page,
+                        draft: fields.draft,
+                    }),
+                    (None, None, Some(heartbeat)) => Ok(FollowItem::Heartbeat { heartbeat }),
+                    _ => Err(serde::de::Error::custom("incomplete Lead stream item")),
+                }
+            }
+        }
+        deserializer.deserialize_any(ItemVisitor)
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct EventPage {
     events: Vec<(u64, Event)>,
     missed: bool,
+}
+
+/// The assistant message still being written, sent only with a page that reaches the
+/// session's last event. Its ID is unique within that session's ring.
+#[derive(Deserialize)]
+pub(super) struct Draft {
+    id: u64,
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +123,8 @@ enum Event {
         role: String,
         text: String,
         truncated: bool,
+        /// The draft this final message replaces.
+        draft_id: Option<u64>,
     },
     #[serde(other)]
     Other,
@@ -71,6 +135,10 @@ pub(super) struct History {
     key: Option<SessionKey>,
     conversation: Option<String>,
     after: u64,
+    /// The draft shown as the transcript's preview row.
+    preview: Option<u64>,
+    /// The draft most recently replaced by its final message; a lagging copy stays hidden.
+    settled: Option<u64>,
 }
 
 impl History {
@@ -128,20 +196,85 @@ impl History {
         Ok(next)
     }
 
+    /// Apply the status, event page and draft sampled together by the hub's session owner.
+    pub(super) fn follow(
+        &mut self,
+        workspace: &mut Workspace,
+        status: StatusView,
+        mut page: EventPage,
+        draft: Option<Box<Draft>>,
+    ) -> Result<(), &'static str> {
+        if !page.events.is_empty()
+            && (matches!(status.phase, Phase::Asleep)
+                || !status
+                    .session
+                    .as_ref()
+                    .and_then(|session| session.last_event)
+                    .is_some_and(|last| page.events.iter().all(|(number, _)| *number <= last)))
+        {
+            return Err("Lead 이벤트에 일치하는 세션 정보가 없어요.");
+        }
+        let last = match &status.session {
+            Some(session) if !matches!(status.phase, Phase::Asleep) => Some(session.last_event),
+            _ => None,
+        };
+        let reached = page.events.last().map(|(number, _)| *number);
+        self.status(workspace, status);
+        // A reconnected stream starts from the retained ring. Its expired prefix is not a new
+        // gap if this browser had already read up to the first retained event.
+        if let Some((first, _)) = page.events.first() {
+            page.missed &= *first > self.after.saturating_add(1);
+        }
+        self.append(workspace, page);
+        // The hub sends a draft only with a page reaching the session's last event, where its
+        // absence ends the preview. A catch-up page leaves the preview to the page that does.
+        if let Some(last) = last
+            && last.is_none_or(|last| reached.unwrap_or(self.after) >= last)
+        {
+            self.preview(workspace, draft.map(|draft| *draft));
+        }
+        workspace.update_notice();
+        Ok(())
+    }
+
+    /// Remove the preview once no current page can carry it.
+    pub(super) fn end_preview(&mut self, workspace: &mut Workspace) {
+        if self.preview.take().is_some() {
+            workspace.messages.discard();
+        }
+    }
+
+    fn preview(&mut self, workspace: &mut Workspace, draft: Option<Draft>) {
+        match draft {
+            // A draft lagging its own final message is not shown again.
+            Some(Draft { id, text }) if self.settled != Some(id) && !text.trim().is_empty() => {
+                self.preview = Some(id);
+                workspace.messages.preview(text);
+                workspace.messages.scroll_after_update();
+            }
+            _ => self.end_preview(workspace),
+        }
+    }
+
     fn status(&mut self, workspace: &mut Workspace, view: StatusView) -> Option<SessionKey> {
         workspace.lead = lead_state(&view);
         workspace.read_notice = view.notice;
         workspace.model = None;
-        if matches!(view.phase, Phase::Asleep) {
-            return None;
-        }
-        let snapshot = view.session?;
+        let snapshot = match view.session {
+            Some(snapshot) if !matches!(view.phase, Phase::Asleep) => snapshot,
+            // No running session is writing a message.
+            _ => {
+                self.end_preview(workspace);
+                return None;
+            }
+        };
         workspace.model = snapshot.model;
         if let Some(id) = &snapshot.key.session_id
             && self.conversation.as_ref() != Some(id)
         {
             if self.conversation.is_some() {
                 workspace.messages.clear();
+                self.preview = None;
                 workspace.history_missed = false;
                 workspace.history_truncated = false;
             }
@@ -150,7 +283,10 @@ impl History {
         if self.key.as_ref() != Some(&snapshot.key)
             || snapshot.last_event.is_some_and(|last| last < self.after)
         {
+            // A new ring numbers its events and drafts afresh.
             self.after = 0;
+            self.end_preview(workspace);
+            self.settled = None;
         }
         self.key = Some(snapshot.key.clone());
         (snapshot.last_event != Some(self.after)).then_some(snapshot.key)
@@ -158,27 +294,43 @@ impl History {
 
     fn append(&mut self, workspace: &mut Workspace, page: EventPage) {
         workspace.history_missed |= page.missed;
+        let mut appended = false;
         for (number, event) in page.events {
             if number <= self.after {
                 continue;
             }
             self.after = number;
+            // OMP can write user text to its session file without emitting an event.
+            // This browser's own requests are shown at submit and settled by receipts.
             if let Event::Message {
                 role,
                 text,
                 truncated,
+                draft_id,
             } = event
+                && role == "assistant"
             {
-                // OMP can write user text to its session file without emitting an event.
-                // This browser's own acknowledged requests come from receipts.
-                if role == "assistant" && !text.trim().is_empty() {
-                    workspace.history_truncated |= truncated;
-                    workspace.messages.push(ChatMessage {
+                let settles = self.preview.take_if(|id| draft_id == Some(*id)).is_some();
+                self.settled = draft_id.or(self.settled);
+                let shown = !text.trim().is_empty();
+                match (settles, shown) {
+                    (true, true) => workspace.messages.settle(text),
+                    // A message ending without text leaves nothing behind its preview.
+                    (true, false) => workspace.messages.discard(),
+                    (false, true) => workspace.messages.push(ChatMessage {
                         role: Role::Assistant,
                         text,
-                    });
+                    }),
+                    (false, false) => {}
+                }
+                if shown {
+                    workspace.history_truncated |= truncated;
+                    appended = true;
                 }
             }
+        }
+        if appended {
+            workspace.messages.scroll_after_update();
         }
     }
 }

@@ -1,13 +1,14 @@
 mod backpressure;
+mod embedded;
 mod lead_watch;
 mod static_web;
 
 use super::*;
 use axum::http::{HeaderValue, StatusCode};
-use proto::{Reply, Response as HubResponse};
+use proto::{MAX_LINE, Reply, Response as HubResponse};
 use std::error::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::net::{TcpStream, UnixListener};
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -63,6 +64,13 @@ async fn harness(exposure: Exposure) -> Result<Harness, Box<dyn Error>> {
 }
 
 async fn harness_with_hub(exposure: Exposure) -> TestResult<(Harness, UnixListener)> {
+    harness_with_follow(exposure, None).await
+}
+
+async fn harness_with_follow(
+    exposure: Exposure,
+    follow: Option<Follow>,
+) -> TestResult<(Harness, UnixListener)> {
     let dir = tempfile::tempdir()?;
     let socket = dir.path().join("hub.sock");
     let hub = UnixListener::bind(&socket)?;
@@ -85,8 +93,8 @@ async fn harness_with_hub(exposure: Exposure) -> TestResult<(Harness, UnixListen
     };
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let app = router(addr, Config { socket, tokens }, mode)?;
-    tokio::spawn(async move { axum::serve(listener, app).await });
+    let app = router(addr, Config { socket, tokens }, mode, follow)?;
+    tokio::spawn(serve_listener(listener, app));
     Ok((Harness { dir, addr, token }, hub))
 }
 
@@ -246,6 +254,40 @@ async fn unknown_tokens_are_closed_unpaired_even_with_a_login_header() -> TestRe
                 assert_eq!(u16::from(frame.code), UNPAIRED);
             }
             other => return Err(format!("expected close {UNPAIRED}, got {other:?}").into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn local_marker_needs_a_local_browser_peer_and_is_never_a_tailnet_token() -> TestResult {
+    let local = harness(Exposure::Local).await?;
+    let origin = format!("http://{}", local.addr);
+    let tail = harness(Exposure::Tailnet).await?;
+    for (h, headers, allowed) in [
+        (&local, vec![("origin", origin.as_str())], true),
+        (&local, vec![], false),
+        (
+            &tail,
+            vec![OWNER_LOGIN, TAIL_HOST, ("origin", TAIL_ORIGIN)],
+            false,
+        ),
+    ] {
+        let mut ws = connect(h, &headers).await?;
+        ws.send(tungstenite::Message::Text(
+            serde_json::to_string(&Hello {
+                token: "local".into(),
+            })?
+            .into(),
+        ))
+        .await?;
+        if allowed {
+            serde_json::from_str::<Welcome>(&next_text(&mut ws).await?)?;
+        } else {
+            assert!(
+                matches!(ws.next().await, Some(Ok(tungstenite::Message::Close(Some(frame)))) if u16::from(frame.code) == UNPAIRED)
+            );
         }
     }
     Ok(())

@@ -55,9 +55,11 @@ pub async fn call(socket: &Path, method: &str, params: Value) -> Result<Value, C
     let reply = tokio::time::timeout(CALL_TIMEOUT, async {
         let mut lines = connect(socket, &request).await?;
         loop {
-            let (_, response) = lines.next_response(request.id).await?;
-            if !matches!(response.reply, Reply::Item(_)) {
-                return Ok(response.reply);
+            let (line, end) = lines.next_reply(request.id).await?;
+            if end {
+                return Response::decode(&line)
+                    .map(|response| response.reply)
+                    .map_err(CallError::Proto);
             }
         }
     })
@@ -90,11 +92,13 @@ pub async fn lead_status(socket: &Path, id: u64) -> Result<StatusView, CallError
 pub struct HubLines(BufReader<UnixStream>);
 
 impl HubLines {
-    pub async fn next_response(&mut self, id: u64) -> Result<(String, Response), CallError> {
+    /// The next line for `id` and whether it ends the request. The body is checked but not
+    /// built: the relay forwards the line itself.
+    pub async fn next_reply(&mut self, id: u64) -> Result<(String, bool), CallError> {
         while let Some(line) = self.next_line().await? {
-            let response = Response::decode(&line).map_err(CallError::Proto)?;
-            if response.id == id {
-                return Ok((line, response));
+            let (reply, end) = Response::decode_end(&line).map_err(CallError::Proto)?;
+            if reply == id {
+                return Ok((line, end));
             }
         }
         Err(CallError::Closed)
@@ -126,6 +130,8 @@ impl HubLines {
         if line.len() > MAX_LINE {
             return Err(CallError::Proto(ProtoError::TooLong(line.len())));
         }
+        // A relayed line can wait in a browser's queue; keep its bytes, not the read's growth.
+        line.shrink_to_fit();
         String::from_utf8(line)
             .map(Some)
             .map_err(|e| CallError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))

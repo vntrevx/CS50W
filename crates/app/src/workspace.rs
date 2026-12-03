@@ -1,11 +1,14 @@
 //! Browser workspace state and the outcomes of submitting one Lead request.
 
+use crate::transcript::Transcript;
 use proto::Reply;
 use serde::Deserialize;
 
 /// Connection and pairing state, distinct from Lead availability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Connection {
+    /// Asking the gate whether this browser needs a pairing code; nothing is offered yet.
+    Checking,
     Unpaired,
     Connecting,
     Connected,
@@ -21,27 +24,15 @@ pub enum LeadState {
     Working,
 }
 
-/// A role that can appear in the chat transcript.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
-    Owner,
-    Assistant,
-}
-
-/// Text as reported by a Lead message event.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ChatMessage {
-    pub role: Role,
-    pub text: String,
-}
-
 /// Browser workspace state; the draft belongs to the caller, not the transport.
 pub struct Workspace {
     pub connection: Connection,
     pub paired: bool,
+    /// The gate on this computer admits the browser without a pairing code to forget.
+    pub local: bool,
     pub lead: LeadState,
     pub model: Option<String>,
-    pub messages: Vec<ChatMessage>,
+    pub(crate) messages: Transcript,
     pub notice: Option<String>,
     pub sending: bool,
     /// Advances only for a receipt acknowledging this exact submission.
@@ -62,12 +53,13 @@ impl Workspace {
             connection: if paired {
                 Connection::Connecting
             } else {
-                Connection::Unpaired
+                Connection::Checking
             },
             paired,
+            local: false,
             lead: LeadState::Unknown,
             model: None,
-            messages: Vec::new(),
+            messages: Transcript::new(),
             notice: None,
             sending: false,
             submitted: 0,
@@ -98,6 +90,8 @@ impl Workspace {
         self.sending = false;
         self.finished = self.finished.wrapping_add(1);
         self.send_notice = notice;
+        // A request still marked as sending got no receipt: it may or may not have arrived.
+        self.messages.doubt_sending();
         self.update_notice();
     }
 }
@@ -120,62 +114,67 @@ struct Receipt {
     reason: Option<String>,
 }
 
-/// One pending browser submission and its transcript position before a reply could arrive.
+/// One pending browser submission; the transcript shows it as sending until the receipt.
 pub(super) struct Submission {
     pub(super) request_id: String,
-    pub(super) text: String,
-    pub(super) position: usize,
+}
+
+/// What a receipt settles about the request shown as sending.
+enum Outcome {
+    Accepted,
+    Refused,
+    Uncertain,
 }
 
 pub(super) const SEND_UNCERTAIN: &str =
     "요청이 접수됐는지 확인할 수 없어요. 다시 보내기 전에 대화 내역을 확인해 주세요.";
 
 impl Workspace {
-    pub(super) fn accept_send_reply(&mut self, request: Submission, reply: Reply) {
-        let (accepted, notice) = match reply {
+    pub(super) fn accept_send_reply(&mut self, request: &Submission, reply: Reply) {
+        let (outcome, notice) = match reply {
             Reply::Ok(value) => match serde_json::from_value::<Receipt>(value) {
                 Ok(receipt) if receipt.request_id == request.request_id => match receipt.state {
-                    ReceiptState::Waiting => {
-                        (true, Some("허브가 요청을 대기열에 넣었어요.".into()))
-                    }
-                    ReceiptState::Sent | ReceiptState::Delivered => (true, None),
+                    ReceiptState::Waiting => (
+                        Outcome::Accepted,
+                        Some("허브가 요청을 대기열에 넣었어요.".into()),
+                    ),
+                    ReceiptState::Sent | ReceiptState::Delivered => (Outcome::Accepted, None),
                     ReceiptState::Duplicate => (
-                        true,
+                        Outcome::Accepted,
                         Some("같은 요청이 이미 접수되어 다시 보내지 않았어요.".into()),
                     ),
                     ReceiptState::InDoubt => (
-                        false,
+                        Outcome::Uncertain,
                         Some(with_reason(SEND_UNCERTAIN, receipt.reason.as_deref())),
                     ),
                     ReceiptState::Failed => (
-                        false,
+                        Outcome::Refused,
                         Some(with_reason(
                             "요청을 전달하지 못했어요.",
                             receipt.reason.as_deref(),
                         )),
                     ),
                 },
-                _ => (false, Some(SEND_UNCERTAIN.into())),
+                _ => (Outcome::Uncertain, Some(SEND_UNCERTAIN.into())),
             },
             Reply::Err(error) => {
-                let notice = if error.code == "gate" {
-                    SEND_UNCERTAIN
+                let (outcome, notice) = if error.code == "gate" {
+                    (Outcome::Uncertain, SEND_UNCERTAIN)
                 } else {
-                    "허브가 요청을 거절했어요."
+                    (Outcome::Refused, "허브가 요청을 거절했어요.")
                 };
-                (false, Some(with_reason(notice, Some(&error.message))))
+                (outcome, Some(with_reason(notice, Some(&error.message))))
             }
-            Reply::Item(_) => (false, Some(SEND_UNCERTAIN.into())),
+            Reply::Item(_) => (Outcome::Uncertain, Some(SEND_UNCERTAIN.into())),
         };
-        if accepted {
-            self.submitted = self.submitted.wrapping_add(1);
-            self.messages.insert(
-                request.position.min(self.messages.len()),
-                ChatMessage {
-                    role: Role::Owner,
-                    text: request.text,
-                },
-            );
+        match outcome {
+            Outcome::Accepted => {
+                self.submitted = self.submitted.wrapping_add(1);
+                self.messages.accept_sending();
+            }
+            // The composer keeps the refused text for another attempt.
+            Outcome::Refused => self.messages.withdraw_sending(),
+            Outcome::Uncertain => self.messages.doubt_sending(),
         }
         self.finish_send(notice);
     }

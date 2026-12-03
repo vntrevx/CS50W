@@ -1,5 +1,6 @@
 [application]
 name = "app"
+public_dir = "assets"
 
 [web.app]
 title = "Cataly"

@@ -9,7 +9,9 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as RoutePath, State};
 use axum::http::StatusCode;
-use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
+use axum::http::header::{
+    CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::stream;
@@ -64,6 +66,7 @@ async fn serve_file(root: Arc<File>, path: String) -> Result<Response, StatusCod
             (CONTENT_TYPE, content_type.to_owned()),
             (CONTENT_LENGTH, size.to_string()),
             (X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+            (CONTENT_SECURITY_POLICY, "frame-ancestors 'none'".to_owned()),
         ],
         Body::from_stream(chunks),
     )

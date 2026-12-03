@@ -1,0 +1,318 @@
+//! Stable DOM nodes for the workspace; transport and transcript state stay in Rust.
+
+use crate::link::{Connection, LeadState, Workspace};
+use std::cell::RefCell;
+use web_sys::wasm_bindgen::{JsCast, JsValue, UnwrapThrowExt};
+use web_sys::{
+    Document, Element, HtmlButtonElement, HtmlElement, HtmlInputElement, HtmlTextAreaElement,
+};
+
+mod events;
+
+pub(crate) struct View {
+    pub(crate) transcript: Element,
+    root: HtmlElement,
+    tools: HtmlElement,
+    connection: HtmlElement,
+    reconnect: HtmlButtonElement,
+    forget: HtmlButtonElement,
+    empty: HtmlElement,
+    pair: HtmlElement,
+    token: HtmlInputElement,
+    pair_button: HtmlButtonElement,
+    footer: HtmlElement,
+    footer_content: HtmlElement,
+    composer: HtmlElement,
+    draft: HtmlTextAreaElement,
+    send_button: HtmlButtonElement,
+    help: HtmlElement,
+    hint: HtmlElement,
+    model: HtmlElement,
+    notice: HtmlElement,
+    state: RefCell<State>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Status {
+    connection: Connection,
+    paired: bool,
+    local: bool,
+    lead: LeadState,
+    sending: bool,
+}
+
+impl Status {
+    const fn can_send(self) -> bool {
+        matches!(self.connection, Connection::Connected)
+            && matches!(self.lead, LeadState::Ready | LeadState::Working)
+            && !self.sending
+    }
+
+    const fn can_pair(self) -> bool {
+        self.shows_pair() && !matches!(self.connection, Connection::Connecting)
+    }
+
+    /// A code is offered only after the gate's 404; a local or unanswered gate never asks for one.
+    const fn shows_pair(self) -> bool {
+        !self.paired
+            && !self.local
+            && matches!(
+                self.connection,
+                Connection::Unpaired | Connection::Connecting
+            )
+    }
+
+    const fn shows_forget(self) -> bool {
+        self.paired && !self.local
+    }
+
+    const fn shows_reconnect(self) -> bool {
+        matches!(self.connection, Connection::Offline)
+    }
+
+    const fn notice_at(self) -> NoticeAt {
+        if self.paired {
+            NoticeAt::Footer
+        } else if self.shows_pair() {
+            NoticeAt::Pair
+        } else {
+            NoticeAt::Empty
+        }
+    }
+
+    const fn hint(self) -> &'static str {
+        match (self.connection, self.lead, self.sending) {
+            (
+                Connection::Checking
+                | Connection::Unpaired
+                | Connection::Connecting
+                | Connection::Offline,
+                _,
+                _,
+            ) => "연결되면 요청을 보낼 수 있어요.",
+            (Connection::Connected, _, true) => "허브에 요청을 전송하고 있어요.",
+            (Connection::Connected, LeadState::Unknown, false) => "Lead 상태를 확인하고 있어요.",
+            (Connection::Connected, LeadState::Unavailable, false) => {
+                "컴퓨터에서 cataly lead start를 실행해 주세요."
+            }
+            (Connection::Connected, LeadState::Working, false) => {
+                "Lead가 작업 중입니다. 새 요청은 허브에서 대기할 수 있어요."
+            }
+            (Connection::Connected, LeadState::Ready, false) => {
+                "요청은 내 컴퓨터의 Cataly 허브로 전송됩니다."
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoticeAt {
+    Footer,
+    Pair,
+    Empty,
+}
+
+#[derive(Default)]
+struct State {
+    status: Option<Status>,
+    model: Option<String>,
+    notice: Option<String>,
+    pending_draft: Option<String>,
+    submitted: u64,
+    finished: u64,
+}
+
+impl View {
+    pub(crate) fn new(document: &Document) -> Result<Self, JsValue> {
+        let view = Self {
+            transcript: node(document, "transcript")?,
+            root: node(document, "workspace")?,
+            tools: node(document, "topbar-tools")?,
+            connection: node(document, "connection")?,
+            reconnect: node(document, "reconnect")?,
+            forget: node(document, "forget")?,
+            empty: node(document, "empty")?,
+            pair: node(document, "pair")?,
+            token: node(document, "token")?,
+            pair_button: node(document, "pair-submit")?,
+            footer: node(document, "footer")?,
+            footer_content: node(document, "footer-content")?,
+            composer: node(document, "composer")?,
+            draft: node(document, "draft")?,
+            send_button: node(document, "send")?,
+            help: node(document, "send-help")?,
+            hint: node(document, "hint")?,
+            model: node(document, "model")?,
+            notice: node(document, "notice")?,
+            state: RefCell::new(State::default()),
+        };
+        // Detached inactive controls retain their handlers but are not present to users or selectors.
+        for node in [
+            &*view.reconnect,
+            &*view.forget,
+            &view.pair,
+            &view.footer,
+            &view.notice,
+        ] {
+            node.remove();
+            node.set_hidden(false);
+        }
+        view.model.remove();
+        Ok(view)
+    }
+
+    pub(crate) fn render(&self, workspace: &Workspace) {
+        let mut state = self.state.borrow_mut();
+        let status = Status {
+            connection: workspace.connection,
+            paired: workspace.paired,
+            local: workspace.local,
+            lead: workspace.lead,
+            sending: workspace.sending,
+        };
+        let prev = state.status;
+        if prev.is_none_or(|prev| {
+            (prev.connection, prev.paired, prev.local)
+                != (status.connection, status.paired, status.local)
+        }) {
+            self.render_connection(prev, status);
+        }
+        let mut settled = false;
+        if state.finished != workspace.finished
+            && let Some(text) = state.pending_draft.take()
+        {
+            settled = true;
+            if state.submitted != workspace.submitted && text == self.draft.value() {
+                self.draft.set_value("");
+            }
+        }
+        state.submitted = workspace.submitted;
+        state.finished = workspace.finished;
+        if settled || prev.is_none_or(|prev| prev.can_send() != status.can_send()) {
+            let enabled = status.can_send() && state.pending_draft.is_none();
+            self.send_button
+                .set_disabled(!enabled || self.draft.value().trim().is_empty());
+        }
+        if prev.is_none_or(|prev| prev.sending != status.sending) {
+            let label = if status.sending {
+                "전송 중"
+            } else {
+                "보내기"
+            };
+            self.send_button.set_text_content(Some(label));
+        }
+        if prev.is_none_or(|prev| prev.hint() != status.hint()) {
+            self.hint.set_text_content(Some(status.hint()));
+        }
+        state.status = Some(status);
+        if state.model != workspace.model {
+            match &workspace.model {
+                Some(model) => {
+                    self.model.set_text_content(Some(&format!("모델: {model}")));
+                    if state.model.is_none() {
+                        append(&self.help, &self.model);
+                    }
+                }
+                None => {
+                    self.model.remove();
+                    self.model.set_text_content(None);
+                }
+            }
+            state.model.clone_from(&workspace.model);
+        }
+        let notice_moved = prev.is_none_or(|prev| prev.notice_at() != status.notice_at());
+        if notice_moved || state.notice != workspace.notice {
+            match &workspace.notice {
+                Some(notice) => {
+                    let parent = match status.notice_at() {
+                        NoticeAt::Footer => &self.footer_content,
+                        NoticeAt::Pair => &self.pair,
+                        NoticeAt::Empty => &self.empty,
+                    };
+                    self.notice.set_text_content(Some(notice));
+                    if notice_moved || state.notice.is_none() {
+                        append(parent, &self.notice);
+                    }
+                }
+                None => {
+                    self.notice.remove();
+                    self.notice.set_text_content(None);
+                }
+            }
+            state.notice.clone_from(&workspace.notice);
+        }
+    }
+
+    fn render_connection(&self, prev: Option<Status>, status: Status) {
+        let label = match status.connection {
+            Connection::Checking => "연결 확인 중",
+            Connection::Unpaired => "연결 필요",
+            Connection::Connecting => "연결 중",
+            Connection::Connected => "게이트 연결됨",
+            Connection::Offline => "연결 끊김",
+        };
+        self.connection.set_text_content(Some(label));
+        self.connection
+            .set_class_name(if status.connection == Connection::Connected {
+                "connection is-connected"
+            } else {
+                "connection"
+            });
+        let changed =
+            |shows: fn(Status) -> bool| prev.is_none_or(|prev| shows(prev) != shows(status));
+        if prev.is_none_or(|prev| prev.paired != status.paired) {
+            if status.paired {
+                self.token.set_value("");
+                append(&self.root, &self.footer);
+            } else {
+                self.footer.remove();
+            }
+            self.forget.set_disabled(false);
+        }
+        if changed(Status::shows_pair) {
+            if status.shows_pair() {
+                append(&self.empty, &self.pair);
+            } else {
+                self.pair.remove();
+            }
+        }
+        if changed(Status::shows_forget) {
+            if status.shows_forget() {
+                append(&self.tools, &self.forget);
+            } else {
+                self.forget.remove();
+            }
+        }
+        if status.shows_reconnect() {
+            self.reconnect.set_disabled(false);
+            // Reconnect precedes Forget in the tab order.
+            let forget = status.shows_forget().then_some(self.forget.as_ref());
+            self.tools
+                .insert_before(&self.reconnect, forget)
+                .unwrap_throw();
+        } else {
+            self.reconnect.remove();
+        }
+        let connecting = status.connection == Connection::Connecting;
+        self.token.set_read_only(connecting);
+        self.pair_button
+            .set_disabled(connecting || self.token.value().trim().is_empty());
+        self.pair_button.set_text_content(Some(if connecting {
+            "연결 중"
+        } else {
+            "연결하기"
+        }));
+    }
+}
+
+fn node<T: JsCast>(document: &Document, id: &str) -> Result<T, JsValue> {
+    document
+        .get_element_by_id(id)
+        .ok_or_else(|| JsValue::from_str(&format!("Cataly document is missing #{id}")))?
+        .dyn_into()
+        .map_err(Into::into)
+}
+
+fn append(parent: &HtmlElement, child: &HtmlElement) {
+    parent.append_child(child).unwrap_throw();
+}

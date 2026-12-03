@@ -34,6 +34,61 @@ async fn send(ws: &mut Browser, id: u64, method: &str, params: Value) -> TestRes
 }
 
 #[tokio::test]
+async fn maximum_size_browser_request_and_hub_stream_item_are_relayed() -> TestResult {
+    let (h, hub) = harness_with_hub(Exposure::Tailnet).await?;
+    let mut ws = paired(&h).await?;
+
+    let id = 17;
+    let mut request = Request::new(id, ECHO_METHOD, json!({"text": "á"}));
+    request.params["text"] = json!(format!(
+        "á{}",
+        "a".repeat(MAX_LINE - request.encode()?.len())
+    ));
+    let line = request.encode()?;
+    assert_eq!(line.len(), MAX_LINE);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        ws.send(ClientMessage::Text(line.into())),
+    )
+    .await??;
+
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(5), hub.accept()).await??;
+    let mut fixture = BufReader::new(stream);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), fixture.read_line(&mut line)).await??;
+    assert_eq!(Request::decode(&line)?, request);
+
+    let start = format!(r#"{{"v":{VERSION},"id":{id},"item":""#);
+    let text = "b".repeat(MAX_LINE - start.len() - 2);
+    let item = format!("{start}{text}\"}}");
+    let ok = format!(r#"{{"v":{VERSION},"id":{id},"ok":true}}"#);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture
+            .get_mut()
+            .write_all(format!("{item}\n{ok}\n").as_bytes()),
+    )
+    .await??;
+    let line = next_text(&mut ws).await?;
+    assert_eq!(line.len(), MAX_LINE);
+    assert_eq!(
+        HubResponse::decode(&line)?,
+        HubResponse {
+            id,
+            reply: Reply::Item(Value::String(text)),
+        },
+    );
+    assert_eq!(
+        HubResponse::decode(&next_text(&mut ws).await?)?,
+        HubResponse {
+            id,
+            reply: Reply::Ok(json!(true)),
+        },
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_oversized_hub_line_errors_its_request_and_the_browser_keeps_working() -> TestResult {
     let (h, hub) = harness_with_hub(Exposure::Tailnet).await?;
     let mut ws = paired(&h).await?;
@@ -110,9 +165,9 @@ async fn a_full_response_queue_stops_the_relay_reading_the_hub() -> TestResult {
     let (h, hub) = harness_with_hub(Exposure::Tailnet).await?;
     let socket = h.dir.path().join("hub.sock");
     let request = Request::new(3, "fixture.stream", json!({}));
-    let (sender, mut receiver) = mpsc::channel::<String>(RESPONSE_QUEUE);
-    let permits = sender.clone();
-    let relayed = tokio::spawn(relay(socket, request.clone(), sender));
+    let (queue, mut receiver) = Queue::new();
+    let permits = queue.clone();
+    let relayed = tokio::spawn(relay(socket, request.clone(), queue));
 
     let (stream, _) = tokio::time::timeout(Duration::from_secs(5), hub.accept()).await??;
     let mut fixture = BufReader::new(stream);
@@ -147,7 +202,8 @@ async fn a_full_response_queue_stops_the_relay_reading_the_hub() -> TestResult {
     for n in 0..STREAM_ITEMS {
         let line = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
             .await?
-            .ok_or("relay closed the queue before the stream ended")?;
+            .ok_or("relay closed the queue before the stream ended")?
+            .line;
         let response = HubResponse::decode(&line)?;
         assert_eq!(response.id, request.id);
         let Reply::Item(item) = response.reply else {
@@ -160,7 +216,8 @@ async fn a_full_response_queue_stops_the_relay_reading_the_hub() -> TestResult {
     }
     let line = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
         .await?
-        .ok_or("relay closed the queue before the terminal reply")?;
+        .ok_or("relay closed the queue before the terminal reply")?
+        .line;
     assert_eq!(
         HubResponse::decode(&line)?,
         HubResponse {
@@ -171,5 +228,29 @@ async fn a_full_response_queue_stops_the_relay_reading_the_hub() -> TestResult {
 
     writer.await??;
     relayed.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_lines_wait_for_queued_bytes_and_all_arrive_in_order() -> TestResult {
+    let (queue, mut receiver) = Queue::new();
+    let line = |c: char| c.to_string().repeat(MAX_LINE / 2 + 1);
+    assert!(queue.send(line('a')).await);
+
+    // Two such lines exceed the byte bound although the queue has free slots.
+    let second = queue.clone();
+    let waiting = tokio::spawn(async move { second.send(line('b')).await });
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!waiting.is_finished(), "a second large line was queued");
+    assert_eq!(queue.capacity(), RESPONSE_QUEUE - 1);
+
+    let first = receiver.recv().await.ok_or("queue closed")?;
+    assert_eq!(first.line, line('a'));
+    drop(first);
+    assert!(tokio::time::timeout(Duration::from_secs(5), waiting).await??);
+    let next = receiver.recv().await.ok_or("queue closed")?;
+    assert_eq!(next.line, line('b'));
     Ok(())
 }

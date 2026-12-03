@@ -1,0 +1,25 @@
+#!/bin/sh
+# DX keeps old content-hashed assets in its output. Build a fresh publish tree,
+# while Cargo's separate build directory retains reusable compilation artifacts.
+set -eu
+if [ "$#" != 1 ] || [ -z "$1" ]; then
+    echo 'usage: scripts/build-web-release NEW_RELEASE_DIRECTORY' >&2
+    exit 2
+fi
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+parent=$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd)
+dest=$parent/$(basename -- "$1")
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+    echo "refusing to replace existing release: $dest" >&2
+    exit 2
+fi
+stage=$(mktemp -d "$parent/.cataly-web.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+cd "$root"
+export CARGO_TARGET_DIR="$stage/target"
+export CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-$root/target/web-build}"
+dx build --locked --package app --web --release
+test -s "$CARGO_TARGET_DIR/dx/app/release/web/public/index.html"
+mkdir -- "$dest"
+mv -- "$CARGO_TARGET_DIR/dx/app/release/web/public" "$dest/public"

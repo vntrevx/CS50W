@@ -1,0 +1,142 @@
+diff --git a/packages/coding-agent/src/session/power-assertion-backend.ts b/packages/coding-agent/src/session/power-assertion-backend.ts
+index 6995244..8481b85 100644
+--- a/packages/coding-agent/src/session/power-assertion-backend.ts
++++ b/packages/coding-agent/src/session/power-assertion-backend.ts
+@@ -25,14 +25,83 @@ const POWER_BACKEND_UNRESPONSIVE_CODE = "PowerBackendUnresponsive:";
+ /** Set once the backend is known absent or hung; both are treated as permanent, so stop retrying. */
+ let powerBackendUnavailable = false;
+ 
++/** A native Linux idle inhibitor and the number of unreleased leases on it. */
++interface SharedIdleInhibitor {
++	readonly native: PowerAssertionHandle;
++	readonly reason: string | undefined;
++	holders: number;
++}
++
+ /**
+- * Start a power assertion. A missing platform backend (headless container with
+- * no D-Bus) is logged at debug once and never retried; a hung backend warns once
+- * and is never retried; any other failure still warns.
++ * Parent and child turns use the same reason. Keep one weak slot rather than retaining every
++ * reason ever requested; other reasons can always acquire their own native assertion.
++ */
++let sharedIdle: WeakRef<SharedIdleInhibitor> | undefined;
++
++function releaseIdle(inhibitor: SharedIdleInhibitor): void {
++	if (--inhibitor.holders !== 0) return;
++	if (sharedIdle?.deref() === inhibitor) sharedIdle = undefined;
++	inhibitor.native.stop();
++}
++
++// If a lease is abandoned, release its share while another lease is live. If all leases
++// have disappeared, nothing roots the native handle and its normal destructor releases it.
++const abandoned = new FinalizationRegistry<WeakRef<SharedIdleInhibitor>>(ref => {
++	const inhibitor = ref.deref();
++	if (inhibitor) releaseIdle(inhibitor);
++});
++
++/** Only a Linux idle-only assertion is one login1 inhibitor that overlapping turns can share. */
++function isSharedIdleInhibitor(options: PowerAssertionOptions): boolean {
++	return (
++		process.platform === "linux" &&
++		options.idle === true &&
++		options.display !== true &&
++		options.system !== true &&
++		options.user !== true
++	);
++}
++
++/**
++ * Start a power assertion. On Linux, an idle-only assertion leases the login1 inhibitor this
++ * process already holds for the same reason; every other assertion is its own native handle.
+  */
+ export function startPowerAssertion(
+ 	options: PowerAssertionOptions,
+ 	start: (options: PowerAssertionOptions) => PowerAssertionHandle = options => PowerAssertion.start(options),
++): PowerAssertionHandle | undefined {
++	if (!isSharedIdleInhibitor(options)) return acquirePowerAssertion(options, start);
++	let inhibitor = sharedIdle?.deref();
++	if (inhibitor && inhibitor.reason !== options.reason) return acquirePowerAssertion(options, start);
++	if (!inhibitor) {
++		const native = acquirePowerAssertion(options, start);
++		if (!native) return undefined;
++		inhibitor = { native, reason: options.reason, holders: 0 };
++		sharedIdle = new WeakRef(inhibitor);
++	}
++	inhibitor.holders++;
++	let leased: SharedIdleInhibitor | undefined = inhibitor;
++	const lease = {
++		stop() {
++			const released = leased;
++			if (!released) return;
++			leased = undefined;
++			abandoned.unregister(lease);
++			releaseIdle(released);
++		},
++	};
++	abandoned.register(lease, sharedIdle!, lease);
++	return lease;
++}
++
++/**
++ * Start a native power assertion. A missing platform backend (headless container with
++ * no D-Bus) is logged at debug once and never retried; a hung backend warns once
++ * and is never retried; any other failure still warns.
++ */
++function acquirePowerAssertion(
++	options: PowerAssertionOptions,
++	start: (options: PowerAssertionOptions) => PowerAssertionHandle,
+ ): PowerAssertionHandle | undefined {
+ 	if (powerBackendUnavailable) return undefined;
+ 	try {
+diff --git a/packages/coding-agent/test/power-assertion-options.test.ts b/packages/coding-agent/test/power-assertion-options.test.ts
+index 72d944d..4fce990 100644
+--- a/packages/coding-agent/test/power-assertion-options.test.ts
++++ b/packages/coding-agent/test/power-assertion-options.test.ts
+@@ -47,6 +47,46 @@ describe("startPowerAssertion", () => {
+ 		expect(debug).toHaveBeenCalledTimes(calls - warns);
+ 	});
+ 
++	it.skipIf(process.platform !== "linux")("leases one Linux idle inhibitor until its last holder stops", () => {
++		const native = { stop: vi.fn() };
++		const start = vi.fn(() => native);
++		const parent = startPowerAssertion(options, start)!;
++		const child = startPowerAssertion(options, start)!;
++		expect(start).toHaveBeenCalledTimes(1);
++		// A repeated stop releases only its own lease, never the child's.
++		parent.stop();
++		parent.stop();
++		expect(native.stop).not.toHaveBeenCalled();
++		child.stop();
++		expect(native.stop).toHaveBeenCalledTimes(1);
++		// The released inhibitor is not reused: the next turn takes a fresh one.
++		startPowerAssertion(options, start)!.stop();
++		expect(start).toHaveBeenCalledTimes(2);
++		expect(native.stop).toHaveBeenCalledTimes(2);
++	});
++
++	it.skipIf(process.platform !== "linux")("does not merge an absent reason with an explicit empty reason", () => {
++		const start = vi.fn(() => ({ stop: vi.fn() }));
++		const first = startPowerAssertion({ idle: true }, start)!;
++		const other = startPowerAssertion({ idle: true, reason: "" }, start)!;
++		try {
++			expect(start).toHaveBeenCalledTimes(2);
++			expect(other).toBe(start.mock.results[1].value);
++		} finally {
++			other.stop();
++			first.stop();
++		}
++	});
++
++	it.each(["display", "system"] as const)("gives each %s assertion its own native handle", mode => {
++		const start = vi.fn(() => ({ stop: vi.fn() }));
++		const first = startPowerAssertion(powerAssertionOptions(mode)!, start);
++		const second = startPowerAssertion(powerAssertionOptions(mode)!, start);
++		expect(start).toHaveBeenCalledTimes(2);
++		expect(first).toBe(start.mock.results[0].value);
++		expect(second).toBe(start.mock.results[1].value);
++	});
++
+ 	it("calls the native PowerAssertion.start with its class as the receiver by default", () => {
+ 		// napi class statics read their class from `this`; an unbound call throws
+ 		// "Failed to create instance of class `start`" and no assertion is held.

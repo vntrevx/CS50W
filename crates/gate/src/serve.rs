@@ -1,8 +1,11 @@
 //! The app's WebSocket bridge. Either a local browser talks to it directly or `tailscale serve`
-//! terminates HTTPS and supplies the owner's login. Both modes require a pairing token before
-//! any hub traffic.
+//! terminates HTTPS and supplies the owner's login. A Linux local browser can authenticate
+//! with its OS user; other clients use a pairing token before any hub traffic.
 
 mod lead_watch;
+mod local_browser;
+mod queue;
+mod websocket;
 
 use std::io;
 use std::net::SocketAddr;
@@ -11,19 +14,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::State;
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Request as HttpRequest, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware;
 use axum::response::Response;
 use axum::routing::get;
+use axum::serve::ListenerExt;
+use futures_util::future::BoxFuture;
 use futures_util::{SinkExt, StreamExt};
 use proto::gate::{Hello, LEAD_STATUS, LEAD_WATCH, UNPAIRED, Welcome};
-use proto::{MAX_LINE, Reply, Request, VERSION};
+use proto::lead::EVENTS_FOLLOW;
+use proto::{Request, VERSION};
+use serde_json::Value;
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::{access, hub, pair, web};
 use lead_watch::{LeadWatch, Subscription};
+use queue::{Queue, Queued, RESPONSE_QUEUE};
+use websocket::{CloseFrame, Message, WebSocket};
 
 pub enum Mode {
     Local(PathBuf),
@@ -37,8 +47,6 @@ pub enum Mode {
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Hub requests one connection may have open at once (streams included).
 const MAX_IN_FLIGHT: usize = 32;
-/// Responses waiting for one browser, excluding the writer and one frame per in-flight relay.
-const RESPONSE_QUEUE: usize = 8;
 /// Disconnect when one frame cannot be flushed; this also cancels the connected hub relays.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -47,20 +55,33 @@ pub struct Config {
     pub tokens: PathBuf,
 }
 
+pub(crate) type Follow =
+    Box<dyn Fn(u64, Value, mpsc::Sender<String>) -> BoxFuture<'static, ()> + Send + Sync>;
+
 struct Bridge {
     config: Config,
+    local_addr: Option<SocketAddr>,
     lead_watch: Arc<LeadWatch>,
+    follow: Option<Follow>,
 }
 
-fn router(bound: SocketAddr, config: Config, mode: Mode) -> io::Result<Router> {
+fn router(
+    bound: SocketAddr,
+    config: Config,
+    mode: Mode,
+    follow: Option<Follow>,
+) -> io::Result<Router> {
     let bridge = Router::new()
         .route("/ws", get(upgrade))
         .with_state(Arc::new(Bridge {
             config,
+            local_addr: matches!(&mode, Mode::Local(_)).then_some(bound),
             lead_watch: Arc::new(LeadWatch::new()),
+            follow,
         }));
     let app = match mode {
         Mode::Local(dir) => bridge
+            .route("/api/local-session", get(local_mode))
             .route_layer(middleware::from_fn(access::local_upgrade))
             .merge(web::router(&dir)?)
             .layer(middleware::from_fn_with_state(bound, access::local_host)),
@@ -83,25 +104,71 @@ fn router(bound: SocketAddr, config: Config, mode: Mode) -> io::Result<Router> {
 }
 
 /// Serves until the listener fails.
-pub async fn run(listen: SocketAddr, config: Config, mode: Mode) -> io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(listen).await?;
+pub(crate) async fn run(
+    listen: SocketAddr,
+    config: Config,
+    mode: Mode,
+    follow: Option<Follow>,
+) -> io::Result<()> {
+    let listener = TcpListener::bind(listen).await?;
     let bound = listener.local_addr()?;
     let socket = config.socket.display().to_string();
     let tokens = config.tokens.display().to_string();
-    let app = router(bound, config, mode)?;
+    let app = router(bound, config, mode, follow)?;
     eprintln!("gate: listening on {bound}, hub {socket}, tokens {tokens}");
-    axum::serve(listener, app).await
+    serve_listener(listener, app).await
 }
 
-async fn upgrade(State(bridge): State<Arc<Bridge>>, ws: WebSocketUpgrade) -> Response {
-    ws.max_message_size(MAX_LINE)
-        .on_upgrade(move |socket| session(socket, bridge))
+async fn serve_listener(listener: TcpListener, app: Router) -> io::Result<()> {
+    let listener = listener.tap_io(|stream| {
+        // Keep adjacent stream items/terminal replies out of Nagle's delayed-ACK wait.
+        if let Err(e) = stream.set_nodelay(true) {
+            eprintln!("gate: setting TCP_NODELAY: {e}");
+        }
+    });
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
-async fn session(mut ws: WebSocket, bridge: Arc<Bridge>) {
-    if !hello(&mut ws, &bridge.config).await {
+async fn local_mode(headers: HeaderMap) -> Result<Response, StatusCode> {
+    use axum::response::IntoResponse;
+    if !cfg!(target_os = "linux") {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if !headers.get("x-cataly-local").is_some_and(|v| v == "1") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // Public mode indicator, not a bearer credential. The WebSocket authenticates its own peer.
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
+        r#"{"token":"local"}"#,
+    )
+        .into_response())
+}
+
+async fn upgrade(
+    State(bridge): State<Arc<Bridge>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: HttpRequest,
+) -> Response {
+    let local = bridge
+        .local_addr
+        .filter(|_| request.headers().contains_key(header::ORIGIN));
+    websocket::accept(request, move |socket| {
+        session(socket, bridge, local.map(|addr| (peer, addr)))
+    })
+}
+
+async fn session(mut ws: WebSocket, bridge: Arc<Bridge>, local: Option<(SocketAddr, SocketAddr)>) {
+    if !hello(&mut ws, &bridge.config, local).await {
         let close = CloseFrame {
-            code: UNPAIRED,
+            code: UNPAIRED.into(),
             reason: "unpaired".into(),
         };
         let _ = ws.send(Message::Close(Some(close))).await;
@@ -113,12 +180,12 @@ async fn session(mut ws: WebSocket, bridge: Arc<Bridge>) {
     let Ok(welcome) = serde_json::to_string(&welcome) else {
         return;
     };
-    if ws.send(Message::Text(welcome.into())).await.is_err() {
+    if ws.send(Message::text(welcome)).await.is_err() {
         return;
     }
 
     let (mut sink, mut incoming) = ws.split();
-    let (out, mut lines) = mpsc::channel::<String>(RESPONSE_QUEUE);
+    let (out, mut lines) = Queue::new();
     let (start, watch_id) = oneshot::channel::<u64>();
     let mut start = Some(start);
     let writer_bridge = Arc::clone(&bridge);
@@ -132,9 +199,9 @@ async fn session(mut ws: WebSocket, bridge: Arc<Bridge>) {
         tokio::pin!(registration);
         let mut subscription: Option<(u64, Subscription)> = None;
         loop {
-            let line = tokio::select! {
+            let (line, room) = tokio::select! {
                 next = lines.recv() => match next {
-                    Some(line) => line,
+                    Some(Queued { line, room }) => (line, Some(room)),
                     None => break,
                 },
                 id = &mut registration, if subscription.is_none() => {
@@ -150,12 +217,27 @@ async fn session(mut ws: WebSocket, bridge: Arc<Bridge>) {
                     let changed = changes.next().await?;
                     Some(serde_json::json!({"v": VERSION, "id": *id, "item": changed}).to_string())
                 }, if subscription.is_some() => match item {
-                    Some(line) => line,
+                    Some(line) => (line, None),
                     None => break,
                 },
             };
+            // Flush a lone notification immediately. If frames are already queued, write
+            // them together rather than forcing one TCP packet per tiny stream item. Each
+            // line's queue room returns once the socket buffer has its copy.
+            let write_ready = async {
+                websocket::feed_text(&mut sink, line).await?;
+                drop(room);
+                for _ in 1..RESPONSE_QUEUE {
+                    let Ok(Queued { line, room }) = lines.try_recv() else {
+                        break;
+                    };
+                    websocket::feed_text(&mut sink, line).await?;
+                    drop(room);
+                }
+                sink.flush().await
+            };
             if !matches!(
-                tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(line.into()))).await,
+                tokio::time::timeout(WRITE_TIMEOUT, write_ready).await,
                 Ok(Ok(()))
             ) {
                 break;
@@ -164,7 +246,13 @@ async fn session(mut ws: WebSocket, bridge: Arc<Bridge>) {
     };
     let mut in_flight = JoinSet::new();
     let reader = async {
-        while let Some(Ok(message)) = incoming.next().await {
+        loop {
+            let message = tokio::select! {
+                // Free finished requests while the browser is quiet, not at its next message.
+                Some(_) = in_flight.join_next(), if !in_flight.is_empty() => continue,
+                message = incoming.next() => message,
+            };
+            let Some(Ok(message)) = message else { break };
             let text = match message {
                 Message::Text(text) => text,
                 Message::Close(_) => break,
@@ -191,13 +279,26 @@ async fn session(mut ws: WebSocket, bridge: Arc<Bridge>) {
                     if request.method == "lead.send" {
                         bridge.lead_watch.lead_sent().await;
                     }
-                    in_flight.spawn(relay(bridge.config.socket.clone(), request, out.clone()));
+                    if request.method == EVENTS_FOLLOW
+                        && let Some(follow) = &bridge.follow
+                    {
+                        // The follow API takes a plain sender; its one-line channel feeds the
+                        // shared queue, which bounds its pages by bytes too.
+                        let (follow_out, follow_lines) = mpsc::channel(1);
+                        let follow = follow(request.id, request.params, follow_out);
+                        let forward = out.clone().forward(follow_lines);
+                        in_flight.spawn(async move {
+                            tokio::join!(follow, forward);
+                        });
+                    } else {
+                        in_flight.spawn(relay(bridge.config.socket.clone(), request, out.clone()));
+                    }
                     continue;
                 }
                 Ok(request) => busy_line(request.id),
                 Err(e) => error_line(0, "bad_request", &e.to_string()),
             };
-            if out.send(error).await.is_err() {
+            if !out.send(error).await {
                 break;
             }
         }
@@ -210,15 +311,27 @@ async fn session(mut ws: WebSocket, bridge: Arc<Bridge>) {
     in_flight.shutdown().await;
 }
 
-/// Reads the first message and checks its token.
-async fn hello(ws: &mut WebSocket, config: &Config) -> bool {
-    let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(HELLO_TIMEOUT, ws.recv()).await
+/// Verify the credential against the selected mode before accepting a hub request.
+async fn hello(
+    ws: &mut WebSocket,
+    config: &Config,
+    local: Option<(SocketAddr, SocketAddr)>,
+) -> bool {
+    let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(HELLO_TIMEOUT, ws.next()).await
     else {
         return false;
     };
     let Ok(hello) = serde_json::from_str::<Hello>(&text) else {
         return false;
     };
+    if hello.token == "local" {
+        let Some((peer, bound)) = local else {
+            return false;
+        };
+        return tokio::task::spawn_blocking(move || local_browser::same_user(peer, bound))
+            .await
+            .unwrap_or(false);
+    }
     match pair::verify(&config.tokens, &hello.token) {
         Ok(known) => known,
         Err(e) => {
@@ -229,7 +342,7 @@ async fn hello(ws: &mut WebSocket, config: &Config) -> bool {
 }
 
 /// Runs one request against the hub, projecting only the gate-local status method.
-async fn relay(socket: PathBuf, request: Request, out: mpsc::Sender<String>) {
+async fn relay(socket: PathBuf, request: Request, out: Queue) {
     if request.method == LEAD_STATUS {
         let id = request.id;
         let line = if !no_params(&request.params) {
@@ -243,27 +356,26 @@ async fn relay(socket: PathBuf, request: Request, out: mpsc::Sender<String>) {
                 Err(e) => error_line(id, "gate", &e.to_string()),
             }
         };
-        let _ = out.send(line).await;
+        out.send(line).await;
         return;
     }
 
+    let id = request.id;
     let result = async {
         let mut lines = hub::connect(&socket, &request).await?;
+        // The hub has the request now; a long stream need not keep its params.
+        drop(request);
         loop {
-            let (line, response) = lines.next_response(request.id).await?;
-            let terminal = !matches!(response.reply, Reply::Item(_));
-            drop(response);
+            let (line, end) = lines.next_reply(id).await?;
             // If the queue is full, leave the remaining stream on the hub socket.
-            if out.send(line).await.is_err() || terminal {
+            if !out.send(line).await || end {
                 return Ok::<(), hub::CallError>(());
             }
         }
     }
     .await;
     if let Err(e) = result {
-        let _ = out
-            .send(error_line(request.id, "gate", &e.to_string()))
-            .await;
+        out.send(error_line(id, "gate", &e.to_string())).await;
     }
 }
 

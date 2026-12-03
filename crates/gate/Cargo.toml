@@ -10,16 +10,20 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4.3"
 hex = "0.4.3"
+# The browser socket upgrade; axum's own WebSocket cannot send a long message as fragments.
+hyper = { version = "1.13.0", default-features = false }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 proto.workspace = true
 rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 serde_json.workspace = true
 sha2 = "0.11.2"
 tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "macros", "time", "sync", "fs"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
 tempfile = "3"
-tokio-tungstenite = "0.30.0"
+tokio-tungstenite = { version = "0.30", features = ["connect"] }

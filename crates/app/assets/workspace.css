@@ -84,6 +84,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:fo
 .connection.is-connected::before { background: var(--accent); }
 
 .conversation { min-block-size: 0; overflow: auto; scrollbar-color: var(--control-line) transparent; scrollbar-width: thin; }
+/* Anchor the scrolling viewport at the newest message without forcing layout on each append.
+   Only the container is reversed; the transcript stays in chronological reading order. */
+.conversation.has-messages { display: flex; flex-direction: column-reverse; }
+.conversation.has-messages > .transcript { flex: none; margin-block-end: auto; }
+.conversation:not(.has-messages) > :is(.transcript, .visually-hidden),
+.conversation.has-messages > .empty { display: none; }
 .content { width: min(100%, var(--measure)); margin-inline: auto; padding: 32px var(--gutter); }
 .empty { display: grid; align-content: center; min-block-size: 100%; }
 .hero-label { color: var(--accent); font-size: 0.875rem; font-weight: 650; margin: 0 0 12px; }
@@ -130,6 +136,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:fo
 .message.owner .message-role { text-align: end; }
 .message-text { white-space: pre-wrap; overflow-wrap: anywhere; word-break: keep-all; margin: 0; }
 .message.owner .message-text { border-radius: var(--radius-panel); padding: 9px 14px; background: var(--wash); }
+/* A request not yet admitted by the hub keeps full-contrast text but no sent wash. */
+.message.owner[data-delivery] .message-text { background: var(--surface); outline: 1px dashed var(--control-line); outline-offset: -1px; }
+.message.owner[data-delivery="uncertain"] .message-text { outline-color: var(--danger); }
+.message.owner[data-delivery="uncertain"] .message-delivery { color: var(--danger); }
 
 .footer { border-block-start: 1px solid var(--line); background: var(--canvas); }
 .footer .content { padding-block: 12px 16px; }
