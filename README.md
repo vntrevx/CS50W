@@ -46,5 +46,7 @@ cargo run --manifest-path integrated/Cargo.toml --locked --release -- web --loca
 1. 깨끗한 OMP `v19.4.2` 체크아웃에서 `git apply --check /absolute/path/to/cataly_app/patches/omp-v19.4.2-prelude-listing.patch`로 확인한 뒤 같은 명령에서 `--check`를 빼고 적용합니다.
    이어서 같은 방식으로 `patches/omp-v19.4.2-stable-tools.patch`를 확인하고 적용합니다. 두 번째 패치는 변경되지 않은 도구 목록의 재생성을 피합니다. 도구·설정 변경 감지와 절전 방지 동작은 유지합니다.
    Linux에서 같은 OMP 프로세스의 여러 턴이 겹칠 때는 `patches/omp-v19.4.2-linux-idle-lease.patch`도 같은 방식으로 적용할 수 있습니다. 같은 사유의 유휴 절전 방지 잠금만 공유합니다. 단독 턴의 첫 잠금, 마지막 턴의 해제, 화면·시스템 절전 설정은 그대로입니다.
+   `patches/omp-v19.4.2-lazy-model-selection.patch`는 `--model 공급자/모델`처럼 속도 접미사가 없는 선택에서 전체 모델 목록을 만들지 않습니다. 전체 목록을 요청하거나 속도 접미사와 실제 모델 이름을 구분해야 할 때는 기존 조회를 유지합니다.
 2. OMP의 빌드 절차에 따라 해당 버전의 네이티브 애드온과 의존성을 준비하고, `packages/coding-agent`에서 `bun run build`로 `dist/omp`를 만듭니다.
 3. Cataly 설정의 `[omp] path`를 빌드한 실행 파일의 절대 경로로 지정합니다. 기존 대화가 끝난 뒤 허브와 Lead를 다시 시작하면 새 프로세스에서 적용됩니다. 시스템 공용 `omp`는 교체할 필요가 없습니다.
+   Linux에서 대화 중 메모리를 줄이려면 `install -m755 /absolute/path/to/cataly_app/scripts/omp-low-memory /path/to/dist/omp-low-memory`로 실행기를 `omp` 옆에 설치한 뒤, `[omp] path`를 이 실행기의 절대 경로로 지정합니다. Bun 1.4.5의 가비지 컬렉터에 작은 메모리 환경을 가정하도록 하는 설정이며, 256 MiB의 메모리 상한을 거는 것은 아닙니다. 긴 대화나 큰 도구 결과에서는 수집 비용이 늘 수 있습니다. 원래 `omp` 경로를 지정하면 되돌릴 수 있습니다.

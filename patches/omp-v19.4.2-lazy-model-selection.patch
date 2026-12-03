@@ -1,0 +1,70 @@
+diff --git a/packages/coding-agent/src/config/model-resolver.ts b/packages/coding-agent/src/config/model-resolver.ts
+index 5451554..a1068e5 100644
+--- a/packages/coding-agent/src/config/model-resolver.ts
++++ b/packages/coding-agent/src/config/model-resolver.ts
+@@ -198,16 +198,17 @@ export function findScopedModelIndex(scoped: ReadonlyArray<{ model: Model }>, mo
+ /**
+  * Split a `:<speed>` suffix off a `--model`/`/model` selector (see {@link splitSpeedSuffix}) unless the
+  * whole selector is the id or `provider/id` of one of `models`: a literal id wins over a speed as it
+- * does over a thinking level.
++ * does over a thinking level. Pass a supplier when the catalog has not been composed yet; selectors
++ * without a speed suffix never need to read it.
+  */
+ export function splitCliModelSpeed(
+ 	selector: string,
+-	models: readonly Model<Api>[],
++	models: readonly Model<Api>[] | (() => readonly Model<Api>[]),
+ ): { base: string; speed?: ModelSpeed } {
+ 	const split = splitSpeedSuffix(selector);
+ 	if (!split.speed) return split;
+ 	const lowered = selector.toLowerCase();
+-	const literal = models.some(
++	const literal = (typeof models === "function" ? models() : models).some(
+ 		model => model.id.toLowerCase() === lowered || formatModelString(model).toLowerCase() === lowered,
+ 	);
+ 	return literal ? { base: selector } : split;
+diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
+index a030c39..24c3482 100644
+--- a/packages/coding-agent/src/main.ts
++++ b/packages/coding-agent/src/main.ts
+@@ -1567,7 +1567,7 @@ export async function buildSessionOptions(
+ 	if (parsed.model) {
+ 		const provider = parsed.provider?.trim().toLowerCase() || modelSelectorProviderHint(parsed.model);
+ 		if (provider) await hydrateModelCaches(new Set([provider]));
+-		const { base: selector, speed } = splitCliModelSpeed(parsed.model, modelRegistry.getAll());
++		const { base: selector, speed } = splitCliModelSpeed(parsed.model, () => modelRegistry.getAll());
+ 		if (speed) options.modelSpeed = speed;
+ 		const exact = provider
+ 			? tryResolveExplicitProviderCliModel(parsed.provider, selector, modelRegistry, disabledProviders)
+diff --git a/packages/coding-agent/test/cli-service-tier-flag.test.ts b/packages/coding-agent/test/cli-service-tier-flag.test.ts
+index c7c8888..c1d11cb 100644
+--- a/packages/coding-agent/test/cli-service-tier-flag.test.ts
++++ b/packages/coding-agent/test/cli-service-tier-flag.test.ts
+@@ -108,6 +108,27 @@ describe("--service-tier", () => {
+ 		const opus = "anthropic/claude-opus-4-5";
+ 		afterEach(() => vi.restoreAllMocks());
+ 
++		it("selects a qualified model without composing the full catalog until listing", async () => {
++			const { auth, registry } = await fixture();
++			try {
++				auth.keys.setRuntime("anthropic", "test-key");
++				const initialRevision = registry.catalogRevision;
++				const options = await buildSessionOptions(
++					parseArgs(["--model", opus]),
++					[],
++					SessionManager.inMemory(),
++					registry,
++					Settings.isolated(),
++				);
++				expect(options.model?.id).toBe("claude-opus-4-5");
++				expect(registry.catalogRevision).toBe(initialRevision);
++				expect(registry.getAll().some(model => model.provider === "openai")).toBe(true);
++				expect(registry.catalogRevision).not.toBe(initialRevision);
++			} finally {
++				auth.close();
++			}
++		});
++
+ 		async function startup(model: string, config: Record<string, string> = {}) {
+ 			const { auth, registry } = await fixture();
+ 			auth.keys.setRuntime("anthropic", "test-key");

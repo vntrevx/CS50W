@@ -1,0 +1,5 @@
+#!/bin/sh
+# Apply the Bun 1.4.x GC heuristic to this Cataly OMP process, not the hub.
+# This value is a sizing hint, not a limit on the process or its tools.
+export BUN_JSC_forceRAMSize=268435456
+exec "${0%/*}/omp" "$@"
