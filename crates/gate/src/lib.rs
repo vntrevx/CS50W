@@ -24,7 +24,7 @@ const USAGE: &str = "usage:
 pub async fn run_cli(args: &[&str]) -> ExitCode {
     match args {
         ["status"] => status().await,
-        ["pair"] => issue_token(),
+        ["pair"] => issue_pairing_token(),
         ["serve", rest @ ..] => match serve_args(rest) {
             Ok((listen, mode)) => serve_cli(listen, mode).await,
             Err(e) => fail(&format!("{e}\n{USAGE}"), 2),
@@ -59,7 +59,8 @@ async fn status() -> ExitCode {
     }
 }
 
-fn issue_token() -> ExitCode {
+/// Issues one pairing token for this user, prints it on stdout and reports the outcome.
+pub fn issue_pairing_token() -> ExitCode {
     let Some(path) = pair::tokens_path(|key| std::env::var_os(key)) else {
         return fail("HOME is not set", 1);
     };

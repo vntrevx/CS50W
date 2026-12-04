@@ -1,0 +1,211 @@
+//! First run and onboarding (OPC-66 to OPC-73): the consent state lives in the hub, not in the
+//! lead's memory. Onboarding starts with one consent question; a "no" is stored and
+//! `onboarding.start` stays closed until the owner brings it up himself. Tools are asked about
+//! one at a time and each answer is kept: no tool's data is read without its own answer. Nothing
+//! else waits for onboarding; work the owner asks for meanwhile runs as usual (plan §7).
+
+use serde_json::{Value, json};
+
+use super::Hub;
+use crate::jobs::memory::Memory;
+use crate::params as p;
+use crate::store::Apply;
+use crate::sys::now_ms;
+
+/// The memory key; job names start with a letter or digit, so no job shares it.
+const JOB: &str = "@onboarding";
+const PHASE: &str = "phase";
+const CONSENT: &str = "consent";
+/// A tool name: letters, digits, `.`, `-`, `_`, at most 64.
+const NAME_MAX: usize = 64;
+const TEXT_MAX: usize = 2000;
+
+async fn load(hub: &Hub) -> Result<Memory, String> {
+    let rows = hub
+        .store
+        .read(|r| r.memory(JOB, false))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Memory::new(JOB, false, rows))
+}
+
+async fn save(hub: &Hub, memory: Memory) -> Result<(), String> {
+    hub.store
+        .apply(Apply {
+            memory: memory.into_writes(),
+            ..Apply::default()
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The first-run line for the recap: what the lead does about onboarding now.
+pub(crate) async fn recap_line(hub: &Hub) -> String {
+    let Ok(memory) = load(hub).await else {
+        return "Onboarding: its record is unreadable; read no tool's data until the owner allows it."
+            .into();
+    };
+    match (memory.get(PHASE, "value"), memory.get(CONSENT, "answer")) {
+        (None, _) => "First run: greet the owner in the web app, then call \
+                      onboarding.start and ask its one consent question; read nothing before the answer."
+            .into(),
+        (Some("running"), None) => {
+            "Onboarding runs: the consent question is unanswered; read nothing yet.".into()
+        }
+        (Some("running"), _) => {
+            "Onboarding runs: ask before reading each tool, finish with onboarding.finish.".into()
+        }
+        (_, Some("no")) => {
+            "Onboarding: the owner declined; it stays closed until he brings it up.".into()
+        }
+        _ => "Onboarding: done.".into(),
+    }
+}
+
+/// Answers the `onboarding` operations; `None` lets any other operation through.
+pub(crate) async fn call(hub: &Hub, op: &str, input: &Value) -> Option<Result<String, String>> {
+    let verb = match op {
+        "onboarding" => "",
+        other => other.strip_prefix("onboarding.")?,
+    };
+    Some(run(hub, verb, input).await)
+}
+
+async fn run(hub: &Hub, verb: &str, input: &Value) -> Result<String, String> {
+    let mut memory = load(hub).await?;
+    let phase = memory.get(PHASE, "value").unwrap_or("new").to_string();
+    let consent = memory.get(CONSENT, "answer").map(str::to_string);
+    let reply = match verb {
+        "" => Ok(view(&memory)),
+        "start" => start(&mut memory, &phase, consent.as_deref(), input),
+        "consent" => {
+            if phase != "running" {
+                return Err("onboarding is not running; call onboarding.start first".into());
+            }
+            let reply = p::REPLY.text(input).ok_or("reply is yes or no")?;
+            let message = p::MESSAGE
+                .text(input)
+                .ok_or("message: the owner's message with the answer")?;
+            if !matches!(reply, "yes" | "no") {
+                return Err("reply is yes or no".into());
+            }
+            memory.transition(CONSENT, "answer", reply);
+            memory.transition(CONSENT, "message", message);
+            memory.transition(CONSENT, "at", &now_ms().to_string());
+            if reply == "no" {
+                memory.transition(PHASE, "value", "done");
+                Ok("Stored: the owner said no. Read nothing; onboarding stays closed until he brings it up.".into())
+            } else {
+                Ok("Stored: the owner agreed. Ask about each tool before reading it (onboarding.tool).".into())
+            }
+        }
+        "tool" => tool(&mut memory, &phase, consent.as_deref(), input),
+        "finish" => {
+            if phase != "running" {
+                return Err("onboarding is not running".into());
+            }
+            let summary = p::TEXT.text(input).ok_or(
+                "text: the short summary of what is known, tools used or skipped, and gaps",
+            )?;
+            if summary.chars().count() > TEXT_MAX {
+                return Err(format!("text is longer than {TEXT_MAX} characters"));
+            }
+            memory.transition(PHASE, "value", "done");
+            memory.transition(PHASE, "summary", summary);
+            Ok("Onboarding is done; post the summary to the owner.".into())
+        }
+        other => Err(format!("unknown onboarding operation '{other}'")),
+    };
+    if reply.is_ok() {
+        save(hub, memory).await?;
+    }
+    reply
+}
+
+fn start(
+    memory: &mut Memory,
+    phase: &str,
+    consent: Option<&str>,
+    input: &Value,
+) -> Result<String, String> {
+    let reopen = p::REOPEN.flag(input);
+    let message = p::MESSAGE.text(input);
+    if phase == "running" {
+        return Ok("Onboarding already runs.".into());
+    }
+    if (consent == Some("no") || phase == "done") && !(reopen && message.is_some()) {
+        return Err(if consent == Some("no") {
+            "The owner declined onboarding. It stays closed until he brings it up; then call \
+             onboarding.start with reopen true and his message."
+                .into()
+        } else {
+            "Onboarding is done. Start it again only when the owner asks: reopen true and the owner's message.".into()
+        });
+    }
+    if reopen {
+        memory.clear(CONSENT, "answer");
+        memory.clear(CONSENT, "message");
+        memory.transition(PHASE, "reopened_by", message.unwrap_or_default());
+    }
+    memory.transition(PHASE, "value", "running");
+    Ok("Onboarding runs. Before reading anything, ask the owner one consent question that says why; \
+        record the answer with onboarding.consent. Work the owner asks for meanwhile goes on as usual."
+        .into())
+}
+
+fn tool(
+    memory: &mut Memory,
+    phase: &str,
+    consent: Option<&str>,
+    input: &Value,
+) -> Result<String, String> {
+    if phase != "running" || consent != Some("yes") {
+        return Err("ask about tools only while onboarding runs with the owner's consent".into());
+    }
+    let name = p::NAME.text(input).ok_or("name: the integration")?;
+    if name.len() > NAME_MAX
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(format!(
+            "name is 1-{NAME_MAX} letters, digits, '.', '-' or '_'"
+        ));
+    }
+    let answer = p::REPLY.text(input).ok_or("reply is allowed or declined")?;
+    if !matches!(answer, "allowed" | "declined") {
+        return Err("reply is allowed or declined".into());
+    }
+    let reads = p::READS
+        .text(input)
+        .ok_or("reads: what it would read and why")?;
+    let message = p::MESSAGE
+        .text(input)
+        .ok_or("message: the owner's message with the answer")?;
+    let subject = format!("tool:{name}");
+    memory.transition(&subject, "answer", answer);
+    memory.transition(&subject, "reads", reads);
+    memory.transition(&subject, "message", message);
+    Ok(format!("Stored: {name} {answer}."))
+}
+
+fn view(memory: &Memory) -> String {
+    let tools: Vec<Value> = memory
+        .with_condition("answer")
+        .into_iter()
+        .filter_map(|(subject, answer)| {
+            let name = subject.strip_prefix("tool:")?.to_string();
+            let reads = memory
+                .get(&subject, "reads")
+                .unwrap_or_default()
+                .to_string();
+            Some(json!({ "name": name, "answer": answer, "reads": reads }))
+        })
+        .collect();
+    json!({
+        "phase": memory.get(PHASE, "value").unwrap_or("new"),
+        "consent": memory.get(CONSENT, "answer"),
+        "tools": tools,
+    })
+    .to_string()
+}

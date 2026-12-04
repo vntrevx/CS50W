@@ -1,0 +1,131 @@
+#!/bin/sh
+# A fake `gh` for tests. It answers from JSON files in the `gh-data` directory next to it and
+# appends each call to `gh-data/calls.log`. It never contacts GitHub.
+#   gh pr list ...        -> gh-data/pr-list.json
+#   gh api [-H h] PATH    -> gh-data/<PATH without query, leading / dropped, / as _>.json
+#                            later pages use <PATH>.page-N.json, or [] when absent
+#                            a missing first-page fixture answers HTTP 404
+#   <response file>.hang  -> never answers; the caller's deadline ends the call
+#   gh repo create O/N --private -> writes repos_O_N.json as a private repository
+#   gh auth status        -> logged in
+#   gh run download ID -n NAME --dir D        -> copies gh-data/artifacts/NAME/* into D
+#   gh release view TAG ...                   -> gh-data/release-TAG.json, else "release not found"
+#   gh release download TAG --dir D [--pattern P]...  -> copies gh-data/release-TAG/* (matching P)
+#   gh release create|upload|edit ...         -> recorded only
+dir=$(cd "$(dirname "$0")" && pwd)/gh-data
+printf '%s\n' "$*" >> "$dir/calls.log"
+# The value after <flag> in the arguments.
+flag() {
+    want=$1
+    shift
+    while [ $# -gt 1 ]; do
+        [ "$1" = "$want" ] && { printf '%s' "$2"; return; }
+        shift
+    done
+}
+# copy_into <from> <to> <args>: the files of <from>, those matching a --pattern when given.
+copy_into() {
+    from=$1
+    to=$2
+    shift 2
+    [ -d "$from" ] || { echo "fake gh: release not found" >&2; exit 1; }
+    mkdir -p "$to"
+    for f in "$from"/*; do
+        [ -e "$f" ] || continue
+        name=${f##*/}
+        keep=1
+        case " $* " in
+        *" --pattern "*)
+            keep=0
+            prev=""
+            for a in "$@"; do
+                # shellcheck disable=SC2254 # the pattern is a glob
+                [ "$prev" = --pattern ] && case "$name" in $a) keep=1 ;; esac
+                prev=$a
+            done
+            ;;
+        esac
+        [ "$keep" = 0 ] || cp "$f" "$to/"
+    done
+    exit 0
+}
+case "$1" in
+auth)
+    exit 0
+    ;;
+run)
+    [ "$2" = download ] || { echo "fake gh: unsupported run command $2" >&2; exit 2; }
+    name=$(flag -n "$@")
+    [ -d "$dir/artifacts/$name" ] || { echo "fake gh: no artifact matches $name" >&2; exit 1; }
+    copy_into "$dir/artifacts/$name" "$(flag --dir "$@")"
+    ;;
+release)
+    case "$2" in
+    view)
+        file="$dir/release-$3.json"
+        [ -f "$file" ] || { echo "release not found" >&2; exit 1; }
+        cat "$file"
+        exit 0
+        ;;
+    download)
+        copy_into "$dir/release-$3" "$(flag --dir "$@")" "$@"
+        ;;
+    create | upload | edit)
+        exit 0
+        ;;
+    *)
+        echo "fake gh: unsupported release command $2" >&2
+        exit 2
+        ;;
+    esac
+    ;;
+esac
+case "$1" in
+pr)
+    file="$dir/pr-list.json"
+    ;;
+repo)
+    [ "$2" = create ] || { echo "fake gh: unsupported repo command $2" >&2; exit 2; }
+    owner=${3%%/*}
+    name=${3#*/}
+    case "$*" in *--private*) private=true ;; *) private=false ;; esac
+    printf '{"name":"%s","private":%s}\n' "$name" "$private" > "$dir/repos_${owner}_${name}.json"
+    echo "https://github.com/$3"
+    exit 0
+    ;;
+api)
+    for last in "$@"; do :; done
+    path=${last%%\?*}
+    path=${path#/}
+    file="$dir/$(printf '%s' "$path" | tr '/' '_').json"
+    case "$last" in
+    *"?page="* | *"&page="*)
+        page=${last##*[?&]page=}
+        page=${page%%&*}
+        if [ "$page" != 1 ]; then
+            file="${file%.json}.page-$page.json"
+            if [ ! -f "$file" ]; then
+                echo '[]'
+                exit 0
+            fi
+        fi
+        ;;
+    esac
+    ;;
+*)
+    echo "fake gh: unsupported command $1" >&2
+    exit 2
+    ;;
+esac
+if [ -f "$file" ]; then
+    if [ -f "$file.hang" ]; then
+        exec sleep 3600
+    fi
+    cat "$file"
+else
+    case "$1" in
+    api) echo "gh: Not Found (HTTP 404)" >&2 ;;
+    *) echo "fake gh: no fixture $(basename "$file")" >&2 ;;
+    esac
+    exit 1
+fi

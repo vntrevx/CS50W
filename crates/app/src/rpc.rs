@@ -1,11 +1,15 @@
-//! Per-socket request correlation, deadlines, and Lead change notifications.
+//! Per-socket request correlation, deadlines, Lead change notifications and the web inbox room
+//! reads: the shown room's posts are read on connect, on every Lead change and on a timer that
+//! runs faster while a request of this room still waits for its receipt or reply.
 
 #[path = "rpc_send.rs"]
 mod send;
 
 use super::chat::{FollowItem, Read};
 use super::workspace::{SEND_UNCERTAIN, Submission};
-use super::{Cmd, End, LeadState, Link, ended};
+use super::{Act, Cmd, End, LeadState, Link, ended};
+use crate::board::{Effects, Poll};
+use crate::ops::{self, Call, Choice};
 use crate::socket::WebSocket;
 use futures_util::{FutureExt, SinkExt, StreamExt, select_biased};
 use gloo_net::websocket::{Message, WebSocketError};
@@ -14,12 +18,18 @@ use proto::gate::LEAD_WATCH;
 use proto::lead::EVENTS_FOLLOW;
 use proto::{Reply, Request, Response};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::future::pending;
 
 const WATCH_ID: u64 = 1;
 const WATCH_MS: u32 = 12_000;
 const READ_MS: u32 = 8_000;
 const SEND_MS: u32 = 30_000;
+/// Room reads while a request of the shown room waits for its receipt or reply.
+const POLL_FAST_MS: u32 = 2_000;
+const POLL_MS: u32 = 10_000;
+/// Room calls queued at most; a full queue drops new reads, never a change.
+const QUEUE_MAX: usize = 16;
 const READ_EXPIRED: &str = "허브 상태 조회 시간이 초과됐어요.";
 const WATCH_EXPIRED: &str = "Lead 변경 알림 연결이 끊어졌어요.";
 
@@ -33,7 +43,13 @@ pub(super) async fn run(socket: WebSocket, link: &mut Link<'_>) -> End {
         retry_read: false,
         read: None,
         send: None,
+        call: None,
+        queue: VecDeque::new(),
+        poll_timer: TimeoutFuture::new(POLL_MS),
     };
+    // The newest page of the shown room, then the room list, before any Lead stream item.
+    session.queue_poll(link, Poll::Posts);
+    session.queue_poll(link, Poll::Rooms);
     if let Err(end) = session.subscribe(EVENTS_FOLLOW).await {
         return end;
     }
@@ -43,6 +59,9 @@ pub(super) async fn run(socket: WebSocket, link: &mut Link<'_>) -> End {
     }
     // A preview is only current on its own stream; a later stream resends or settles it.
     link.history.end_preview(&mut link.workspace);
+    // Reads restart on the next socket; shown posts stay and are merged by their IDs.
+    link.workspace.board.disconnect();
+    link.render();
     end
 }
 
@@ -68,6 +87,10 @@ struct Session {
     retry_read: bool,
     read: Option<Flight<Read>>,
     send: Option<Flight<Submission>>,
+    /// The room call in flight; one at a time keeps page order and cursors simple.
+    call: Option<Flight<Call>>,
+    queue: VecDeque<Call>,
+    poll_timer: TimeoutFuture,
 }
 
 enum Next {
@@ -76,6 +99,8 @@ enum Next {
     WatchTimeout,
     ReadTimeout,
     SendTimeout,
+    CallTimeout,
+    Poll,
 }
 
 impl Session {
@@ -85,14 +110,35 @@ impl Session {
             let next = select_biased! {
                 () = flight_timeout(&mut self.read).fuse() => Next::ReadTimeout,
                 () = flight_timeout(&mut self.send).fuse() => Next::SendTimeout,
+                () = flight_timeout(&mut self.call).fuse() => Next::CallTimeout,
                 cmd = link.commands.next().fuse() => Next::Command(cmd),
                 message = self.socket.next().fuse() => Next::Incoming(message),
                 () = timeout(self.watch_timer.as_mut()).fuse() => Next::WatchTimeout,
+                () = (&mut self.poll_timer).fuse() => Next::Poll,
             };
             let result = match next {
-                Next::Command(Some(Cmd::Send(text))) => self.send(link, text).await,
+                Next::Command(Some(Cmd::Send(text))) => {
+                    let sent = self.send(link, text).await;
+                    // Poll this room quickly until its receipt and reply posts are read.
+                    self.rearm(link);
+                    sent
+                }
                 Next::Command(Some(cmd @ (Cmd::Reconnect | Cmd::Forget))) => {
                     return End::Command(cmd);
+                }
+                Next::Command(Some(Cmd::Room(room))) => {
+                    if link.select_room(&room) {
+                        // Replies for the previous room are dropped by their room on arrival.
+                        self.queue.retain(|call| !matches!(call, Call::Posts { room: Some(_), .. }));
+                        self.queue_poll(link, Poll::Posts);
+                        self.queue_poll(link, Poll::Rooms);
+                        self.rearm(link);
+                    }
+                    Ok(())
+                }
+                Next::Command(Some(Cmd::Act(act))) => {
+                    self.act(link, act);
+                    Ok(())
                 }
                 Next::Command(Some(Cmd::Pair(_))) => continue,
                 Next::Command(None) => return End::Quit,
@@ -102,6 +148,20 @@ impl Session {
                 }
                 Next::Incoming(Some(Err(error))) => return ended(error),
                 Next::Incoming(None) => return End::Closed("게이트 연결이 끊어졌어요.".into()),
+                Next::CallTimeout => {
+                    if let Some(flight) = self.call.take() {
+                        link.workspace.board.expire(&flight.value);
+                        link.workspace.update_notice();
+                        link.render();
+                    }
+                    Ok(())
+                }
+                Next::Poll => {
+                    self.queue_poll(link, Poll::Posts);
+                    self.queue_poll(link, Poll::Rooms);
+                    self.rearm(link);
+                    Ok(())
+                }
                 Next::ReadTimeout | Next::WatchTimeout => {
                     let why = if matches!(next, Next::WatchTimeout) {
                         WATCH_EXPIRED
@@ -134,7 +194,128 @@ impl Session {
                     return end;
                 }
             }
+            if let Err(end) = self.next_call(link).await {
+                return end;
+            }
         }
+    }
+
+    /// Restarts the room timer; it runs fast while this room waits for a receipt or reply.
+    fn rearm(&mut self, link: &Link<'_>) {
+        let waiting = self.send.is_some()
+            || link.workspace.messages.awaiting_reply()
+            || link
+                .workspace
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.room == link.workspace.board.room);
+        self.poll_timer = TimeoutFuture::new(if waiting { POLL_FAST_MS } else { POLL_MS });
+    }
+
+    /// Queues `poll`'s read unless the same read is queued or in flight.
+    fn queue_poll(&mut self, link: &Link<'_>, poll: Poll) {
+        if let Some(call) = poll.call(&link.workspace.board) {
+            self.queue_call(call);
+        }
+    }
+
+    fn queue_call(&mut self, call: Call) {
+        let repeated = self
+            .call
+            .as_ref()
+            .map(|flight| &flight.value)
+            .into_iter()
+            .chain(&self.queue)
+            .any(|other| other.same_read(&call));
+        if repeated || (!call.mutates() && self.queue.len() >= QUEUE_MAX) {
+            return;
+        }
+        self.queue.push_back(call);
+    }
+
+    /// Sends the next queued room call when none is in flight.
+    async fn next_call(&mut self, link: &mut Link<'_>) -> Result<(), End> {
+        while self.call.is_none() {
+            let Some(call) = self.queue.pop_front() else {
+                return Ok(());
+            };
+            // A read of a room no longer shown is not worth sending.
+            if let Call::Posts { room: Some(room), .. } = &call
+                && *room != link.workspace.board.room
+            {
+                continue;
+            }
+            let (method, params) = match call.checked() {
+                Ok(request) => request,
+                Err(why) => {
+                    link.workspace
+                        .board
+                        .set_notice(true, format!("{}: {why}", call.label()));
+                    link.workspace.update_notice();
+                    link.render();
+                    continue;
+                }
+            };
+            let (id, line) = self.line(method, params).map_err(End::Closed)?;
+            self.socket.send(Message::Text(line)).await.map_err(ended)?;
+            link.workspace.board.begin(&call);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let deadline = call.deadline_ms() as u32;
+            self.call = Some(Flight {
+                id,
+                value: call,
+                timer: TimeoutFuture::new(deadline),
+            });
+        }
+        Ok(())
+    }
+
+    /// A button inside a post: answer a question, fetch a file or older posts.
+    fn act(&mut self, link: &mut Link<'_>, act: Act) {
+        let board = &mut link.workspace.board;
+        let call = match act {
+            Act::Older => board.older_call(),
+            Act::File { post, index } => board.start_download(post, index),
+            Act::Option { question, option } => ops::request_id().map(|request_id| Call::Answer {
+                question,
+                choice: Choice::Option(option),
+                request_id,
+            }),
+        };
+        if let Some(call) = call
+            && !board.is_working(&call)
+        {
+            self.queue_call(call);
+        }
+        link.workspace.update_notice();
+        link.render();
+    }
+
+    /// Applies the answer to the room call in flight and queues what it asks for next.
+    fn receive_call(&mut self, link: &mut Link<'_>, call: &Call, reply: Reply<FollowItem>) {
+        let reply = match reply {
+            Reply::Ok(value) => Ok(value),
+            Reply::Err(error) => Err(error),
+            Reply::Item(_) => return,
+        };
+        let workspace = &mut link.workspace;
+        let Effects { calls, polls, save } =
+            workspace.board.apply(&mut workspace.messages, call, reply);
+        workspace.update_notice();
+        for call in calls {
+            self.queue_call(call);
+        }
+        for poll in polls {
+            self.queue_poll(link, poll);
+        }
+        if let Some(saved) = save {
+            link.save_file(&saved);
+        }
+        if matches!(call, Call::Posts { room: Some(_), .. }) {
+            link.workspace.messages.scroll_after_update();
+            self.rearm(link);
+        }
+        link.render();
     }
 
     async fn subscribe(&mut self, method: &str) -> Result<(), End> {
@@ -167,8 +348,21 @@ impl Session {
             Reply::Err(error) => Reply::Err(error),
             Reply::Item(_) => return Ok(()),
         };
+        if let Some(request) = self.call.take_if(|request| request.id == id) {
+            self.receive_call(link, &request.value, reply);
+            return Ok(());
+        }
+        let reply = match reply {
+            Reply::Ok(value) => Reply::Ok(value),
+            Reply::Err(error) => Reply::Err(error),
+            Reply::Item(_) => return Ok(()),
+        };
         if let Some(request) = self.send.take_if(|request| request.id == id) {
             link.workspace.accept_send_reply(&request.value, reply);
+            super::save_pending(link.workspace.pending.as_ref());
+            // The stored post and the reply are read from the room now and then quickly.
+            self.queue_poll(link, Poll::Posts);
+            self.rearm(link);
             link.render();
         } else if let Some(request) = self.read.take_if(|request| request.id == id) {
             let next = {
@@ -233,6 +427,8 @@ impl Session {
                     link.history
                         .follow(&mut link.workspace, status, page, draft)
                         .map_err(|message| End::Closed(message.into()))?;
+                    // A Lead change may be this room's reply; its post is the durable copy.
+                    self.queue_poll(link, Poll::Posts);
                     link.render();
                     self.watch_mode = WatchMode::Native;
                 }

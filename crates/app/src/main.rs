@@ -1,9 +1,14 @@
 //! The Cataly workspace in a browser, connected to the owner's hub through the gate.
 
+#[path = "../../../hub/src/sys/base64.rs"]
+mod base64;
+mod board;
 mod link;
+mod ops;
 mod socket;
 mod transcript;
 mod ui;
+mod voice;
 
 use std::rc::Rc;
 use web_sys::wasm_bindgen::{JsValue, UnwrapThrowExt};
@@ -23,7 +28,7 @@ fn mount() -> Result<(), JsValue> {
     workspace.messages.mount(view.transcript.clone())?;
     view.render(&workspace);
     // The static shell lives for the document. Its handlers own the single command sender.
-    let (sender, receiver) = futures_channel::mpsc::channel(4);
+    let (sender, receiver) = futures_channel::mpsc::channel(16);
     view.bind(sender)?;
     wasm_bindgen_futures::spawn_local(async move {
         link::run(receiver, workspace, &view, token).await;

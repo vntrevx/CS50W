@@ -1,43 +1,59 @@
 # Cataly Web
 
-Cataly의 Lead와 브라우저에서 대화하는 독립 웹앱입니다. 웹 게이트를 [Cataly](https://github.com/vntrevx/Cataly) 허브와 한 프로세스에서 실행하거나, 이미 실행 중인 허브에 Unix 소켓으로 연결할 수 있습니다. Discord 계정, 서버, 봇 토큰은 필요하지 않습니다. OMP 실행과 모델 인증은 기존 Cataly 호스트에서 담당합니다.
+Cataly 허브와 웹 게이트를 한 프로세스로 실행하는 로컬 웹앱입니다. `hub/`에는 [Cataly 원본](https://github.com/vntrevx/Cataly/tree/8ef1e227cb66b63e7e272b2bf2555bb1e8965cb0)에서 가져온 허브·CLI·OMP 확장이 들어 있습니다. 소스 라이선스와 저작권 고지는 `hub/LICENSE`, `hub/NOTICE`에 있습니다.
 
 ## 시작하기
 
-1. Cataly와 OMP가 설치된 컴퓨터에서 Cataly 설정 파일(`~/.config/cataly/config.toml` 또는 `$XDG_CONFIG_HOME/cataly/config.toml`)에 `[lead]`의 `model`을 현재 사용 중인 OMP의 `provider/id`로 설정합니다. 필요하면 `cwd`도 작업할 절대 경로로 지정합니다. 웹 전용 설정에는 채팅 릴레이 항목을 추가하지 않아도 됩니다. `cataly config check`로 검증한 뒤 `cataly hub`를 실행하세요. Lead 자동 시작을 끈 경우 `cataly lead start`로 시작합니다.
-2. 이 저장소 루트에서 Dioxus CLI 0.7.10과 `wasm32-unknown-unknown` 타깃으로 웹앱을 빌드합니다.
+1. OMP에서 사용할 모델을 인증하고, `~/.config/cataly/config.toml` 또는 `$XDG_CONFIG_HOME/cataly/config.toml`의 `[lead] model`을 해당 `provider/id`로 지정합니다. 웹 채팅에는 메시징 계정이나 봇 토큰이 필요 없습니다.
+2. 저장소 루트에서 Dioxus CLI 0.7.10과 `wasm32-unknown-unknown` 타깃을 사용해 릴리스를 만들고 실행합니다.
 
    ```sh
    release=$(mktemp -d)
    scripts/build-web-release "$release/web"
-   cargo run -p gate -- serve --local --web-dir "$release/web/public"
+   # 새 설치에서만: OMP가 이 빌드의 확장을 찾도록 연결합니다. 기존 링크를 덮어쓰지 않습니다.
+   extensions="${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}/extensions"
+   mkdir -p "$extensions"
+   ln -s "$release/web/cataly.ts" "$extensions/cataly.ts"
+   export PATH="$release/web:$PATH"  # 이 릴리스의 cataly CLI를 사용
+   "$release/web/cataly-web"
    ```
 
-   배포용 디렉터리는 매번 새로 만듭니다. Rust 컴파일 캐시는 재사용하지만 이전 버전의 JS·Wasm 파일은 새 릴리스에 복사하지 않습니다.
+   실행 파일과 `public/`을 같은 릴리스 디렉터리에 두세요. 인자 없이 실행하면 자기 옆의 자산을 사용해 `127.0.0.1:7778`에 바인딩합니다. 빌드 스크립트는 기존 릴리스 디렉터리를 덮어쓰지 않습니다.
 
-3. 같은 Linux 계정의 브라우저에서 `http://127.0.0.1:7778/`을 열면 코드 입력 없이 채팅할 수 있습니다. 게이트는 연결을 연 브라우저 소켓의 소유자를 확인합니다. Linux가 아닌 호스트에서는 `gate pair`를 사용합니다. `CATALY_SOCKET`을 지정해서 허브를 실행했다면 게이트에도 같은 값을 지정합니다.
+3. 같은 Linux 계정의 브라우저에서 `http://127.0.0.1:7778/`을 열면 코드 입력 없이 채팅할 수 있습니다. 게이트는 연결을 연 브라우저 소켓의 소유자를 확인합니다. 페어링이 필요한 환경에서는 `"$release/web/cataly-web" pair`로 접속 코드를 발급합니다.
 
 대화 사이의 RAM 사용량을 줄이려면 Cataly 설정의 기존 `[lead]`에 `idle_sleep = "5m"`을 지정합니다(기본값 `2h`). 작업·승인·활성 Lane 등이 남아 있으면 재우지 않습니다. 완전히 유휴인 Lead는 OMP를 종료하고 다음 입력에서 같은 세션을 재개합니다. 재개 직후의 첫 응답에는 프로세스 시작 시간이 추가되며, 대화 중인 OMP의 사용량을 줄이는 옵션은 아닙니다.
 
-### 허브와 게이트를 한 프로세스에서 실행하기
+### 포트나 웹 자산 경로를 직접 지정하기
 
-`cataly::run_with_gateway`를 제공하는 Cataly 소스가 필요합니다. 이 모드는 기존 허브에 붙는 것이 아니라 **허브 자체를 시작**하므로 같은 상태 디렉터리를 사용하는 `cataly hub`나 같은 포트의 `gate serve`를 동시에 띄우지 마세요. 위와 같은 Lead 설정과 웹앱 빌드를 사용합니다.
+이 모드는 저장소의 `hub/`를 빌드해 **허브 자체를 시작**합니다. 별도의 Cataly 체크아웃은 필요하지 않습니다. 같은 상태 디렉터리를 쓰는 허브를 두 개 띄우지 마세요.
 
 ```sh
-# 최초 한 번: 웹앱과 함께 검증한 허브 커밋을 받습니다.
-git clone --branch feat/lead-event-stream --single-branch https://github.com/vntrevx/Cataly.git integrated/upstream
-git -C integrated/upstream switch --detach 8ef1e227cb66b63e7e272b2bf2555bb1e8965cb0
-cargo build --manifest-path integrated/Cargo.toml --locked --release
-cargo run --manifest-path integrated/Cargo.toml --locked --release -- web --local --web-dir "$release/web/public"
+"$release/web/cataly-web" web --local --listen 127.0.0.1:7778 --web-dir "$release/web/public"
 ```
 
-브라우저 주소와 접속 방법은 분리 모드와 같습니다. 통합 모드의 Lead 이벤트는 중간 Unix 소켓 없이 웹 연결의 출력 큐로 전달됩니다. 다른 제어 요청과 기존 CLI는 허브의 제어 소켓을 계속 사용합니다.
+Lead 이벤트는 허브에서 브라우저 연결로 직접 스트리밍합니다. CLI와 다른 제어 요청은 허브의 Unix 소켓을 사용합니다.
 
 다른 기기에서 사용하려면 `--local` 대신 `--login <Tailscale 로그인>`으로 게이트를 실행하고, Tailscale Serve로 게이트의 루프백 주소를 **tailnet 내부**에 HTTPS로 프록시합니다. 이 모드는 등록된 Tailscale 로그인과 연결 코드를 모두 확인합니다. 게이트를 일반 네트워크에 직접 노출하지 마세요.
+
+이 앱은 한 사람이 신뢰하는 로컬 계정에서 쓰는 도구입니다. Linux에서는 게이트가 연결을 열 때 소켓 소유자와 프로세스를 확인하며, 허브가 실행 중인 Lead·Lane에서 온 것으로 확인한 연결은 거부합니다. 이 검사는 같은 OS 계정의 프로그램을 서로 격리하는 샌드박스가 아닙니다. 신뢰하지 않는 프로그램에 소유자 계정이나 페어링 파일을 공유하지 마세요. Linux 밖에서는 같은 방식으로 소켓 소유자를 확인할 수 없어 페어링 토큰이 필요합니다.
 
 보내기를 누르면 내 메시지가 즉시 `전송 중`으로 표시되고, 허브가 접수하면 같은 말풍선에서 표시가 사라집니다. 접수 여부를 확인할 수 없을 때는 `접수 확인 불가`로 남으며 자동으로 재전송하지 않습니다. 스트리밍을 지원하는 허브에서는 답변의 첫 텍스트부터 같은 말풍선에 이어 표시하고 완료 시 최종 답변으로 확정합니다. 중간 텍스트를 보내지 않는 허브나 모델은 완성된 답변만 표시합니다. 생성 중인 텍스트는 별도 대화 기록으로 저장하지 않습니다.
 
 웹 화면은 Lead 대화에 집중합니다. 음성, 알림 패널, Lane 관리, 대화상자 승인은 웹 화면에서 제공하지 않습니다.
+
+### 기존 허브 설정 옮기기
+
+기존 파일에 `[discord]` 또는 `kind = "discord"`가 있으면 새 허브는 그대로 시작하지 않습니다. 새 릴리스의 `cataly`로 변환 내용을 먼저 확인하세요. 첫 명령은 파일을 변경하지 않습니다.
+
+```sh
+"$release/web/cataly" config migrate --file "$config" --json
+# 위 결과의 before 값을 확인한 뒤, 같은 파일에 적용할 때만:
+"$release/web/cataly" config migrate --file "$config" --write --expect "$before"
+"$release/web/cataly" config check --file "$config"
+```
+
+`config`에는 옮길 파일 경로를, `before`에는 미리보기에서 확인한 해시를 지정합니다. 원본은 같은 디렉터리의 `<파일명>.pre-web`에 보관합니다. 어떤 웹 방으로 옮길지 알 수 없는 메모나 충돌하는 설정이 있으면 변환하지 않습니다. 이 명령은 설정만 옮기며 Discord 서버의 과거 메시지를 다운로드하지 않습니다.
 
 ### Cataly에만 OMP 요청 준비 최적화 적용하기
 

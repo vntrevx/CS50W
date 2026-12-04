@@ -10,6 +10,11 @@ use web_sys::{
 mod events;
 
 pub(crate) struct View {
+    rooms: HtmlElement,
+    room_form: HtmlElement,
+    room_name: HtmlInputElement,
+    room_title: HtmlElement,
+    older: HtmlButtonElement,
     pub(crate) transcript: Element,
     root: HtmlElement,
     tools: HtmlElement,
@@ -120,11 +125,19 @@ struct State {
     pending_draft: Option<String>,
     submitted: u64,
     finished: u64,
+    /// The room list and title last drawn: generation of the board's rooms and view.
+    drawn: Option<(u64, u64)>,
+    older: Option<bool>,
 }
 
 impl View {
     pub(crate) fn new(document: &Document) -> Result<Self, JsValue> {
         let view = Self {
+            rooms: node(document, "rooms")?,
+            room_form: node(document, "room-new")?,
+            room_name: node(document, "room-name")?,
+            room_title: node(document, "room-title")?,
+            older: node(document, "older")?,
             transcript: node(document, "transcript")?,
             root: node(document, "workspace")?,
             tools: node(document, "topbar-tools")?,
@@ -241,6 +254,78 @@ impl View {
             }
             state.notice.clone_from(&workspace.notice);
         }
+        let board = &workspace.board;
+        let drawn = (board.changed.rooms, board.changed.view);
+        if state.drawn != Some(drawn) {
+            self.render_rooms(workspace);
+            state.drawn = Some(drawn);
+        }
+        let older = board.older.is_some();
+        if state.older != Some(older) {
+            self.older.set_hidden(!older);
+            state.older = Some(older);
+        }
+    }
+
+    /// Puts the draft of a request a reload left unsettled back in the composer.
+    pub(crate) fn restore_draft(&self, text: &str) {
+        if self.draft.value().is_empty() {
+            self.draft.set_value(text);
+        }
+    }
+
+    /// One button per room the hub lists, plus the shown room when it has no post yet. The
+    /// shown room is marked with `aria-current`.
+    fn render_rooms(&self, workspace: &Workspace) {
+        let board = &workspace.board;
+        let title = board
+            .room_entry(&board.room)
+            .and_then(|r| r.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| room_label(&board.room));
+        self.room_title.set_text_content(Some(&title));
+        let Some(document) = self.rooms.owner_document() else {
+            return;
+        };
+        self.rooms.set_text_content(None);
+        let mut listed: Vec<(&str, String, u32)> = board
+            .rooms
+            .iter()
+            .filter(|r| !r.archived || r.room == board.room)
+            .map(|r| {
+                let label = r
+                    .title
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| room_label(&r.room));
+                (r.room.as_str(), label, r.unread)
+            })
+            .collect();
+        if !listed.iter().any(|(room, ..)| *room == board.room) {
+            listed.insert(0, (board.room.as_str(), room_label(&board.room), 0));
+        }
+        for (room, label, unread) in listed {
+            let Ok(item) = document.create_element("li") else {
+                return;
+            };
+            let Ok(button) = document.create_element("button") else {
+                return;
+            };
+            button.set_class_name("room");
+            drop(button.set_attribute("type", "button"));
+            drop(button.set_attribute("data-room", room));
+            if room == board.room {
+                drop(button.set_attribute("aria-current", "true"));
+            }
+            let text = if unread > 0 && room != board.room {
+                format!("{label} ({unread})")
+            } else {
+                label
+            };
+            button.set_text_content(Some(&text));
+            drop(item.append_child(&button));
+            drop(self.rooms.append_child(&item));
+        }
     }
 
     fn render_connection(&self, prev: Option<Status>, status: Status) {
@@ -315,4 +400,13 @@ fn node<T: JsCast>(document: &Document, id: &str) -> Result<T, JsValue> {
 
 fn append(parent: &HtmlElement, child: &HtmlElement) {
     parent.append_child(child).unwrap_throw();
+}
+
+/// The name a room shows when it has no title.
+fn room_label(room: &str) -> String {
+    if room == crate::ops::HOME {
+        "Lead 대화".to_owned()
+    } else {
+        room.to_owned()
+    }
 }

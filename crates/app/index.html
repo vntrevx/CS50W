@@ -11,12 +11,18 @@
     <div class="shell">
       <aside class="rail" aria-label="작업공간">
         <div class="brand"><span class="mark" aria-hidden="true">C</span><span>Cataly</span></div>
-        <p class="workspace-label">내 작업공간</p>
-        <p class="workspace-note">이 브라우저에서 내 컴퓨터로</p>
+        <p class="workspace-label" id="rooms-label">대화방</p>
+        <ul class="rooms" id="rooms" aria-labelledby="rooms-label"></ul>
+        <form class="room-new" id="room-new">
+          <label class="field">새 대화방
+            <input class="token" id="room-name" type="text" autocomplete="off" spellcheck="false" maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9.@_\-]*" placeholder="예: design">
+          </label>
+          <button class="action secondary" id="room-open" type="submit">열기</button>
+        </form>
       </aside>
       <main class="main" id="workspace">
         <header class="topbar">
-          <span class="topbar-title">Lead 대화</span>
+          <span class="topbar-title" id="room-title">Lead 대화</span>
           <div class="topbar-tools" id="topbar-tools">
             <span class="connection" id="connection" role="status">연결 확인 중</span>
             <button class="action secondary" id="reconnect" type="button" hidden>다시 연결</button>
@@ -25,7 +31,8 @@
         </header>
         <section class="conversation" aria-label="대화 내역" tabindex="0">
           <h1 class="visually-hidden">Lead 대화</h1>
-          <ol class="content transcript" id="transcript" role="list" aria-label="Lead 메시지" aria-live="polite"></ol>
+          <ol class="content transcript" id="transcript" role="list" aria-label="대화 메시지" aria-live="polite"></ol>
+          <div class="content older-row"><button class="action secondary" id="older" type="button" hidden>이전 메시지 보기</button></div>
           <div class="content empty" id="empty">
             <p class="hero-label">Cataly 작업공간</p>
             <h1 class="hero-title">무엇을 함께 할까요?</h1>

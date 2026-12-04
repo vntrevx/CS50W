@@ -1,9 +1,12 @@
 //! The app's WebSocket bridge. Either a local browser talks to it directly or `tailscale serve`
 //! terminates HTTPS and supplies the owner's login. A Linux local browser can authenticate
-//! with its OS user; other clients use a pairing token before any hub traffic.
+//! with its OS user; other clients use a pairing token before any hub traffic. On Linux every
+//! loopback connection is also traced to its process ([`peer`]): one inside a session the hub
+//! runs never gets the owner's authority, whatever it presents. After the handshake only the
+//! browser surface of [`proto::web`] reaches the hub.
 
 mod lead_watch;
-mod local_browser;
+pub(crate) mod peer;
 mod queue;
 mod websocket;
 
@@ -17,7 +20,7 @@ use axum::Router;
 use axum::extract::{ConnectInfo, Request as HttpRequest, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::serve::ListenerExt;
 use futures_util::future::BoxFuture;
@@ -32,6 +35,7 @@ use tokio::task::JoinSet;
 
 use crate::{access, hub, pair, web};
 use lead_watch::{LeadWatch, Subscription};
+use peer::{Proof, Source};
 use queue::{Queue, Queued, RESPONSE_QUEUE};
 use websocket::{CloseFrame, Message, WebSocket};
 
@@ -60,9 +64,12 @@ pub(crate) type Follow =
 
 struct Bridge {
     config: Config,
-    local_addr: Option<SocketAddr>,
+    bound: SocketAddr,
+    /// Local mode: the browser may present the local marker instead of a token.
+    local: bool,
     lead_watch: Arc<LeadWatch>,
     follow: Option<Follow>,
+    proof: Proof,
 }
 
 fn router(
@@ -70,14 +77,17 @@ fn router(
     config: Config,
     mode: Mode,
     follow: Option<Follow>,
+    proof: Proof,
 ) -> io::Result<Router> {
     let bridge = Router::new()
         .route("/ws", get(upgrade))
         .with_state(Arc::new(Bridge {
             config,
-            local_addr: matches!(&mode, Mode::Local(_)).then_some(bound),
+            bound,
+            local: matches!(&mode, Mode::Local(_)),
             lead_watch: Arc::new(LeadWatch::new()),
             follow,
+            proof,
         }));
     let app = match mode {
         Mode::Local(dir) => bridge
@@ -114,7 +124,7 @@ pub(crate) async fn run(
     let bound = listener.local_addr()?;
     let socket = config.socket.display().to_string();
     let tokens = config.tokens.display().to_string();
-    let app = router(bound, config, mode, follow)?;
+    let app = router(bound, config, mode, follow, Proof::hub())?;
     eprintln!("gate: listening on {bound}, hub {socket}, tokens {tokens}");
     serve_listener(listener, app).await
 }
@@ -134,7 +144,6 @@ async fn serve_listener(listener: TcpListener, app: Router) -> io::Result<()> {
 }
 
 async fn local_mode(headers: HeaderMap) -> Result<Response, StatusCode> {
-    use axum::response::IntoResponse;
     if !cfg!(target_os = "linux") {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -157,16 +166,17 @@ async fn upgrade(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: HttpRequest,
 ) -> Response {
-    let local = bridge
-        .local_addr
-        .filter(|_| request.headers().contains_key(header::ORIGIN));
-    websocket::accept(request, move |socket| {
-        session(socket, bridge, local.map(|addr| (peer, addr)))
-    })
+    // Once per connection, while it is open: never on the per-message path.
+    let source = bridge.proof.source(peer, bridge.bound, !bridge.local).await;
+    if source == Source::Refused {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let browser = request.headers().contains_key(header::ORIGIN);
+    websocket::accept(request, move |socket| session(socket, bridge, source, browser))
 }
 
-async fn session(mut ws: WebSocket, bridge: Arc<Bridge>, local: Option<(SocketAddr, SocketAddr)>) {
-    if !hello(&mut ws, &bridge.config, local).await {
+async fn session(mut ws: WebSocket, bridge: Arc<Bridge>, source: Source, browser: bool) {
+    if !hello(&mut ws, &bridge, source, browser).await {
         let close = CloseFrame {
             code: UNPAIRED.into(),
             reason: "unpaired".into(),
@@ -260,7 +270,14 @@ async fn session(mut ws: WebSocket, bridge: Arc<Bridge>, local: Option<(SocketAd
             };
             while in_flight.try_join_next().is_some() {}
             let watching = start.is_none();
-            let error = match Request::decode(&text) {
+            // Only the browser surface reaches the hub, each method in its typed shape.
+            let decoded = Request::decode(&text)
+                .map_err(|e| error_line(0, "bad_request", &e.to_string()))
+                .and_then(|request| match proto::web::admit(&request.method, &request.params) {
+                    Ok(()) => Ok(request),
+                    Err(refusal) => Err(error_line(request.id, refusal.code, &refusal.message)),
+                });
+            let error = match decoded {
                 Ok(request) if request.method == LEAD_WATCH => {
                     if !no_params(&request.params) {
                         error_line(request.id, "bad_request", "watch takes no params")
@@ -296,7 +313,7 @@ async fn session(mut ws: WebSocket, bridge: Arc<Bridge>, local: Option<(SocketAd
                     continue;
                 }
                 Ok(request) => busy_line(request.id),
-                Err(e) => error_line(0, "bad_request", &e.to_string()),
+                Err(line) => line,
             };
             if !out.send(error).await {
                 break;
@@ -311,12 +328,10 @@ async fn session(mut ws: WebSocket, bridge: Arc<Bridge>, local: Option<(SocketAd
     in_flight.shutdown().await;
 }
 
-/// Verify the credential against the selected mode before accepting a hub request.
-async fn hello(
-    ws: &mut WebSocket,
-    config: &Config,
-    local: Option<(SocketAddr, SocketAddr)>,
-) -> bool {
+/// Verify the credential against the selected mode before accepting a hub request, then, for a
+/// local process, that it runs outside every session the hub hosts.
+async fn hello(ws: &mut WebSocket, bridge: &Bridge, source: Source, browser: bool) -> bool {
+    let config = &bridge.config;
     let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(HELLO_TIMEOUT, ws.next()).await
     else {
         return false;
@@ -324,20 +339,27 @@ async fn hello(
     let Ok(hello) = serde_json::from_str::<Hello>(&text) else {
         return false;
     };
-    if hello.token == "local" {
-        let Some((peer, bound)) = local else {
-            return false;
-        };
-        return tokio::task::spawn_blocking(move || local_browser::same_user(peer, bound))
-            .await
-            .unwrap_or(false);
-    }
-    match pair::verify(&config.tokens, &hello.token) {
-        Ok(known) => known,
-        Err(e) => {
-            eprintln!("gate: reading {}: {e}", config.tokens.display());
-            false
+    let credential = if hello.token == "local" {
+        // The marker names the browser's OS user; only a socket of that user carries it.
+        bridge.local && browser && matches!(source, Source::Local { .. })
+    } else {
+        match pair::verify(&config.tokens, &hello.token) {
+            Ok(known) => known,
+            Err(e) => {
+                eprintln!("gate: reading {}: {e}", config.tokens.display());
+                false
+            }
         }
+    };
+    if !credential {
+        return false;
+    }
+    match source {
+        Source::Local { inode } => bridge.proof.outside_sessions(&config.socket, inode).await,
+        Source::Ingress => true,
+        #[cfg(not(target_os = "linux"))]
+        Source::Unverified => true,
+        Source::Refused => false,
     }
 }
 

@@ -1,0 +1,37 @@
+#!/bin/sh
+# A fake `npm` for tests. It answers from the `npm-data` directory next to it and appends each
+# call to `npm-data/calls.log`. It never contacts the registry.
+#   npm whoami                    -> a user
+#   npm view <name>@<v> version   -> <v> when the line <name>@<v> is in npm-data/published,
+#                                    nothing for another version of a package listed there, else E404
+#   npm view <name> dist-tags --json -> npm-data/dist-tags-<name>.json, else {}
+#   npm publish ...               -> recorded only
+#   npm pack ...                  -> the npm named in npm-data/real-npm
+dir=$(cd "$(dirname "$0")" && pwd)/npm-data
+printf '%s\n' "$*" >> "$dir/calls.log"
+case "$1" in
+whoami)
+    echo tester
+    ;;
+view)
+    if [ "$3" = dist-tags ]; then
+        cat "$dir/dist-tags-$2.json" 2>/dev/null || echo '{}'
+    elif grep -qxF "$2" "$dir/published" 2>/dev/null; then
+        echo "${2##*@}"
+    elif grep -q "^${2%@*}@" "$dir/published" 2>/dev/null; then
+        :
+    else
+        echo "npm error code E404" >&2
+        exit 1
+    fi
+    ;;
+publish)
+    ;;
+pack)
+    exec "$(cat "$dir/real-npm")" "$@"
+    ;;
+*)
+    echo "fake npm: unsupported command $1" >&2
+    exit 2
+    ;;
+esac

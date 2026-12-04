@@ -1,0 +1,796 @@
+// Cataly bridge for OMP (DESIGN 3.5, 4.3, 10.6; EXT-01 to EXT-37 kept parts), loaded by every OMP process from the
+// global extension folder. Inert unless the session carries a Cataly launch token or the session marker and the
+// hub accepts it: until then only the session start and switch handlers, no timer, connection or prompt text. An
+// accepted session forwards events, offers the hub's tools, appends its guidance, asks it at stop and keeps
+// tool-result fingerprints; a Tern session also takes commands, fences switches and offers forms. The hub decides.
+
+import { lstatSync } from "node:fs";
+import { dirname } from "node:path";
+import type {
+	AgentToolResult, BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionAskDialogQuestion, ExtensionContext,
+	MessageEndEvent, SessionStopEventResult, ToolCallEvent, ToolCallEventResult, ToolDefinition, ToolExecutionEndEvent,
+	ToolExecutionStartEvent, ToolExecutionUpdateEvent,
+} from "@oh-my-pi/pi-coding-agent";
+
+const PROTOCOL = 1;
+const MODEL_RESOLUTION = 2;
+const VERSION = "0.0.0-source"; // `cataly extension` writes the release file with it filled in (IR req. 5-6)
+const MARKER = "cataly";
+const DELIVERY = "cataly-delivery";
+const [CONNECT_MS, HEARTBEAT_MS, SILENT_MS, CHANGE_MS] = [1_000, 15_000, 45_000, 10_000];
+const [TOOL_MS, SHELL_MS, STOP_MS, SHUTDOWN_MS] = [5_000, 2_000, 1_000, 500];
+const [BUFFER_EVENTS, BUFFER_BYTES, LINE_MAX, TEXT_CUT, CALLS_KEPT, IDS_KEPT] = [1_000, 1 << 20, 1 << 20, 2_048, 4_096, 1_024];
+const BACKOFF_S = [1, 2, 4, 8, 16, 30];
+const UNSURE = "nothing was recorded or started unless the hub reports otherwise. Retrying is safe.";
+
+type Json = Record<string, unknown>;
+type Ctx = ExtensionContext;
+type Pi = ExtensionAPI;
+
+/** One stream connection, as returned by `Deps.connect`. */
+export interface Wire { write(line: string): void; close(): void }
+
+export interface Deps {
+	env: Record<string, string | undefined>;
+	connect(path: string, onLine: (line: string) => void, onClose: () => void): Promise<Wire>;
+	uid(): number;
+}
+
+/** Bun's Unix socket client, line-framed; only in the user's own private socket directory (DESIGN 8). */
+export async function unixConnect(path: string, onLine: (line: string) => void, onClose: () => void): Promise<Wire> {
+	if (!privateDir(dirname(path), process.getuid?.() ?? -1)) throw new Error("the hub socket's directory is not private");
+	let buf = "";
+	const utf8 = new TextDecoder(); // streaming: a character split across chunks is kept until its last byte
+	let closed = false;
+	const end = () => void (closed || ((closed = true), onClose()));
+	const data = (s: { end(): void }, chunk: Uint8Array) => {
+		buf += utf8.decode(chunk, { stream: true });
+		if (buf.length > LINE_MAX * 2) return void ((buf = ""), s.end());
+		for (let at = buf.indexOf("\n"); at >= 0; at = buf.indexOf("\n")) {
+			const line = buf.slice(0, at);
+			buf = buf.slice(at + 1);
+			if (line.trim()) onLine(line);
+		}
+	};
+	const sock = await withTimeout(Bun.connect({ unix: path, socket: { data, close: end, error: end } }), CONNECT_MS);
+	if (!sock) throw new Error("the hub did not accept a connection within 1 s");
+	return { write: line => void (closed || sock.write(line)), close: () => (sock.end(), end()) };
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
+	const { promise, resolve } = Promise.withResolvers<T | undefined>();
+	const timer = setTimeout(() => resolve(undefined), ms);
+	p.then(resolve, () => resolve(undefined)).finally(() => clearTimeout(timer));
+	return promise;
+}
+
+/** The user's own directory, mode 0700 or stricter, not a symlink: no other user can stand in for the hub. */
+export function privateDir(dir: string, uid: number): boolean {
+	const s = safe(() => lstatSync(dir));
+	return Boolean(s && !s.isSymbolicLink() && s.isDirectory() && s.uid === uid && (s.mode & 0o077) === 0);
+}
+
+/** The hub socket: the launch's `CATALY_SOCKET`, else the per-user default (EXT-33). */
+export function socketPath(deps: Deps): string {
+	const { CATALY_SOCKET: given, XDG_RUNTIME_DIR: run } = deps.env;
+	if (given) return given;
+	const candidate = run ? `${run}/cataly/hub.sock` : "";
+	if (candidate && candidate.length < (process.platform === "darwin" ? 104 : 108)) return candidate;
+	return `/tmp/cataly-${deps.uid()}/hub.sock`;
+}
+
+/** Runs `fn`; a throw from OMP's side never escapes into the session. */
+function safe<T>(fn: () => T): T | undefined {
+	try { return fn(); } catch { return undefined; }
+}
+
+function marked(ctx: Ctx): boolean {
+	const branch = safe(() => ctx.sessionManager.getBranch()) ?? [];
+	return branch.some(e => e.type === "custom" && e.customType === MARKER);
+}
+
+function continuing(reason: unknown): boolean {
+	return reason === "new" || reason === "fork" || reason === "session_branch";
+}
+
+interface VisibleText { text: string; truncated: boolean }
+
+/** Project public text only, without joining an unbounded message before applying the wire cap. */
+function visibleText(content: unknown): VisibleText {
+	let text = "", truncated = false, blocks = 0;
+	const append = (part: string) => {
+		const room = TEXT_CUT - text.length;
+		text += part.slice(0, room);
+		truncated = part.length > room;
+	};
+	if (typeof content === "string") append(content);
+	else if (Array.isArray(content)) {
+		for (const b of content) {
+			if (b?.type !== "text" || typeof b.text !== "string") continue;
+			if (blocks++ > 0) append("\n");
+			if (!truncated) append(b.text);
+			if (truncated) break;
+		}
+	}
+	if (truncated && /[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
+	return { text, truncated };
+}
+
+/** Drops run timing, job bookkeeping and file locations from result details (EVR req. 13). */
+function stable(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(stable);
+	if (!value || typeof value !== "object") return value;
+	const out: Json = {};
+	for (const key of Object.keys(value as Json).sort())
+		if (!/^(duration|elapsed|startedAt|endedAt|timestamp|time|jobId|outputPath|artifactPath|path)/i.test(key))
+			out[key] = stable((value as Json)[key]);
+	return out;
+}
+
+/** SHA-256 over the tool name, visible content and structured details (EVR req. 13). */
+export function fingerprint(tool: string, result: Json | undefined): string {
+	const hasher = new Bun.CryptoHasher("sha256");
+	hasher.update(JSON.stringify([tool, stable(result?.content ?? null), stable(result?.details ?? null)]));
+	return hasher.digest("hex");
+}
+
+interface Call { tool: string; cwd: string; starts: number; command?: string; fingerprint?: string; error?: boolean; running?: boolean }
+
+/** Read the live model once so its base identity and route describe the same selection. */
+const currentModel = (ctx: Ctx) => safe(() => ctx.models?.current?.() ?? ctx.model);
+
+type Model = NonNullable<Ctx["model"]>;
+
+const modelId = (model: Model | undefined) => model ? `${model.provider}/${model.id}` : undefined;
+
+/** Match OMP's single-upstream routing on the live Model (including custom aggregator URLs). */
+function upstreamOf(model: Model | undefined): string | undefined {
+	const compat = model?.compat;
+	if (!compat) return;
+	const url = model.baseUrl?.toLowerCase();
+	const vercel = model.provider === "vercel-ai-gateway" || url?.includes("ai-gateway.vercel.sh");
+	const openrouter = model.provider === "openrouter" || url?.includes("openrouter.ai");
+	const routing = vercel && "vercelGatewayRouting" in compat ? compat.vercelGatewayRouting
+		: openrouter && "openRouterRouting" in compat ? compat.openRouterRouting : undefined;
+	if (routing?.only?.length === 1) return routing.only[0];
+}
+
+const lastThinking = (ctx: Ctx) => safe(() => ctx.sessionManager.getEntries().findLast(entry => entry.type === "thinking_level_change"));
+
+/** Agent registry IDs of this realm's accepted sessions and subagents, with the session the hub knows. */
+const owners = new Map<string, string>();
+
+/** The bridge state of one OMP process. */
+export class Bridge {
+	wired = false; role = "none"; key: string | undefined; toolsActive: Promise<unknown> = Promise.resolve();
+	guidance = ""; session = ""; ctx!: Ctx;
+	// The connection, its numbering, its offline buffer and its reconnect state (EXT req. 13-15).
+	wire: Wire | undefined;
+	connecting = false; shutting = false;
+	next = 1; seq = 0;
+	pending = new Map<number, (v: Json | undefined, refused?: boolean) => void>();
+	queue: string[] = [];
+	queued = 0; dropped = 0;
+	lastRx = 0; attempt = 0;
+	warned = false; lastAnswer = false; shell = false; fallbackTo = "";
+	calls = new Map<string, Call>(); pin: string | undefined;
+	// Terminal sessions (DESIGN 4.3): change mark, commands applying, order, delivery outcomes, open forms.
+	tern = false;
+	private draftTimer?: NodeJS.Timeout;
+	private draftNext = 0;
+	private draftPending?: VisibleText;
+	changing = 0; applying = 0;
+	chain = Promise.resolve();
+	delivered = new Map<string, { key: string; out: Json }>();
+	forms = new Map<string, (answer: unknown) => void>();
+	token: string | undefined; parent = "";
+	private sessionFile = "";
+	private reportedCapabilities: string | undefined;
+	private helloId: string | undefined; // Private to this bridge, never inherited with the launch token.
+	private registered = new Set<string>();
+	private switchTo: Json | undefined;
+	private thinkingStart: string | undefined;
+	private thinkingJournal: { launch?: boolean; saved_auto?: boolean; changed_auto?: boolean } = {};
+
+	constructor(readonly pi: Pi, readonly deps: Deps) {
+		this.token = deps.env.CATALY_LAUNCH || undefined;
+	}
+
+	/** Session start or switch: a candidate connects; anything else stays inert (EXT req. 1-3). A subagent of an
+	 * accepted session connects as `sub` with its parent: its spawner's session in this realm, else (inside a hub
+	 * launch) its header's parent file, which the hub resolves. Its veto stands first, so no verdict blocks (EXT req. 9). */
+	async consider(ctx: Ctx, transition?: Json): Promise<void> {
+		const sub = ctx?.agent?.kind === "sub";
+		if (sub && (this.wired || this.parent)) return;
+		const id = String(ctx.sessionManager?.getSessionId?.() ?? "");
+		const file = String(ctx.sessionManager?.getSessionFile?.() ?? "");
+		if (this.wired && this.role !== "none") {
+			const switched = id !== this.session || file !== this.sessionFile;
+			if (switched || transition?.reason === "resume") await this.anchorThinking(ctx, transition?.reason);
+			this.ctx = ctx;
+			this.changing = 0;
+			if (switched) {
+				this.clearDraft();
+				this.calls.clear(); this.fallbackTo = ""; this.lastAnswer = false;
+				this.session = id; this.sessionFile = file;
+				owners.set(String(ctx.agent?.id), id);
+				const change: Json = this.switchTo = { session: id, file, ...transition };
+				const answer = await this.request("bridge.switch", change, TOOL_MS);
+				if (this.switchTo !== change) return;
+				if (!answer && continuing(change.reason)) return this.wire?.close();
+				this.switchTo = undefined;
+				this.apply(answer ?? { role: "none" });
+				if (this.role !== "none") this.resend();
+				this.capabilities();
+			}
+			return;
+		}
+		if (sub) {
+			const header = this.token ? safe(() => ctx.sessionManager.getHeader()?.parentSession) : undefined;
+			[this.parent, this.token] = [owners.get(String(ctx.agent.parentId)) ?? header ?? "", undefined];
+			if (!this.parent) return;
+			this.pi.on("tool_call", (e, c) => this.veto(e, c));
+		} else if (!this.token && !marked(ctx)) return;
+		this.ctx = ctx;
+		this.session = id; this.sessionFile = file;
+		await this.anchorThinking(ctx, transition?.reason);
+		await this.connect();
+	}
+
+	file(): string {
+		return String(this.ctx?.sessionManager?.getSessionFile?.() ?? "");
+	}
+
+	/** Stock restores the branch's mode. The hub supplies any launch override from its start specification. */
+	private async anchorThinking(ctx: Ctx, reason: unknown): Promise<void> {
+		this.thinkingStart = lastThinking(ctx)?.id;
+		if (reason === "fork" || reason === "session_branch") return;
+		const branch = safe(() => ctx.sessionManager.getBranch()) ?? [];
+		// Fresh sessions have no mode to restore. The standalone bridge loads only OMP's session reader when needed;
+		// an OMP without that module leaves `saved_auto` unknown instead of stopping the bridge.
+		const journal = branch.length ? await import("@oh-my-pi/pi-coding-agent/session/session-context").catch(() => undefined) : undefined;
+		const saved = safe(() => journal?.buildSessionContext(branch, branch.at(-1)?.id).configuredThinkingLevel);
+		this.thinkingJournal = { launch: reason === undefined && Boolean(this.token), saved_auto: saved === undefined ? undefined : saved === "auto" };
+	}
+
+	private observeThinking(ctx: Ctx): void {
+		if (ctx.sessionManager.getSessionId() !== this.session || this.file() !== (ctx.sessionManager.getSessionFile() ?? "")) return;
+		const entry = lastThinking(ctx);
+		if (entry && entry.id !== this.thinkingStart) this.thinkingJournal.changed_auto = (entry.configured ?? entry.thinkingLevel) === "auto";
+	}
+
+	private liveModelFacts(ctx: Ctx) {
+		this.observeThinking(ctx);
+		const model = currentModel(ctx);
+		return { model: modelId(model), upstream: upstreamOf(model), thinking: safe(() => this.pi.getThinkingLevel?.()),
+			thinking_journal: this.thinkingJournal };
+	}
+
+	/** Idle, model, thinking and goal as OMP reports them now (HOST req. 94-95). */
+	facts(ctx: Ctx): Json {
+		const modes = safe(() => ctx.sessionModes?.getState());
+		const goal = modes && { status: modes.goal.status, objective: modes.goal.objective };
+		return { idle: Boolean(safe(() => ctx?.isIdle?.())), ...this.liveModelFacts(ctx), goal };
+	}
+
+	async connect(): Promise<void> {
+		if (this.connecting || this.shutting) return;
+		this.connecting = true;
+		this.wire = await this.deps.connect(socketPath(this.deps), line => this.receive(line), () => this.closed()).catch(() => undefined);
+		if (!this.wire) return void ((this.connecting = false), this.retry());
+		this.lastRx = Date.now();
+		const [cwd, agent, mode] = [this.ctx.cwd ?? "", this.ctx.agent?.kind ?? "main", this.ctx.mode ?? ""].map(String);
+		const ids = { version: VERSION, token: this.token, key: this.key, session: this.session, file: this.file(), parent: this.parent,
+			continuation: continuing(this.switchTo?.reason) ? this.switchTo?.reason : undefined };
+		const caps = { model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, hello_id: this.helloId ??= crypto.randomUUID() };
+		const hello = { ext: PROTOCOL, ...ids, ...caps, pid: process.pid, cwd, agent, mode, marker: marked(this.ctx), ...this.facts(this.ctx) };
+		let answer = await this.request("bridge.hello", hello, TOOL_MS, true);
+		if (!answer) return void (this.wire?.close(), (this.connecting = false), this.retry());
+		this.token = undefined;
+		if (this.wired && hello.session !== this.session) return void (this.wire?.close(), (this.connecting = false), this.retry());
+		if (answer.role !== "lead" && answer.role !== "lane") return void (this.apply({ ...answer, role: "none" }), (this.connecting = false));
+		[this.attempt, this.key] = [0, String(answer.key ?? "")];
+		const change = this.switchTo;
+		if (change && continuing(change.reason)) {
+			answer = await this.request("bridge.switch", change, TOOL_MS);
+			if (this.switchTo !== change) return void (this.connecting = false);
+			if (!answer) return void (this.wire?.close(), (this.connecting = false), this.retry());
+			this.switchTo = undefined;
+		}
+		this.apply(answer);
+		if (this.role === "none") return void (this.connecting = false);
+		owners.set(String(this.ctx.agent?.id), this.parent || this.session);
+		if (!this.wired) this.wire_up();
+		else this.resend();
+		this.reportedCapabilities = undefined; // A new connection needs its own snapshot, including after a hub restart.
+		this.capabilities();
+		this.status(answer.status as string | undefined);
+		this.warned = this.connecting = false;
+		if (!this.wire) this.retry();
+	}
+
+	apply(answer: Json | undefined): void {
+		if (!answer) return;
+		this.role = String(answer.role ?? this.role);
+		if (typeof answer.key === "string") this.key = answer.key;
+		if (typeof answer.guidance === "string") this.guidance = answer.guidance;
+		if ("pin" in answer || this.role !== "lane") this.pin = typeof answer.pin === "string" ? answer.pin : undefined;
+		if (answer.shell !== undefined) this.shell = Boolean(answer.shell);
+		if (typeof answer.tern === "boolean") this.tern = answer.tern;
+		if (Array.isArray(answer.tools) || this.role === "none") this.set_tools(answer);
+		if (this.role === "none") {
+			this.clearDraft();
+			this.switchTo = undefined;
+			[this.key, this.guidance, this.pin, this.shell, this.tern] = [undefined, "", undefined, false, false];
+			owners.delete(String(this.ctx?.agent?.id));
+			this.queue = []; this.queued = 0; this.dropped = 0;
+			this.wire?.close(); this.wire = undefined;
+			this.status(undefined);
+		}
+		if (this.role !== "none" && !this.parent && this.ctx && !marked(this.ctx))
+			safe(() => this.pi.appendEntry(MARKER, { v: PROTOCOL }));
+	}
+
+	/** Reconnect: snapshot first, then what was buffered, then how much was lost (EXT req. 13-14). */
+	resend(): void {
+		this.send("bridge.event", { kind: "snapshot", session: this.session, role: this.role, ...this.facts(this.ctx), last_seq: this.seq });
+		for (const line of this.queue.splice(0)) this.wire?.write(line);
+		this.queued = 0;
+		if (this.dropped > 0) this.event("dropped", { count: this.dropped });
+		this.dropped = 0;
+	}
+
+	retry(): void {
+		if (this.shutting) return;
+		if (!this.warned) {
+			this.warned = true;
+			safe(() => this.ctx?.ui?.notify?.("Cataly hub not reachable; retrying.", "warning"));
+			this.status("Cataly offline");
+		}
+		const wait = BACKOFF_S[Math.min(this.attempt, BACKOFF_S.length - 1)] * 1000;
+		this.attempt += 1;
+		this.timer(() => { if (!this.wired || this.role !== "none") void this.connect(); }, wait, false);
+	}
+
+	closed(): void {
+		this.clearDraft();
+		this.wire = undefined;
+		for (const resolve of this.pending.values()) resolve(undefined);
+		this.pending.clear();
+		if (this.wired && !this.connecting && this.role !== "none" && !this.shutting) this.retry();
+	}
+
+	receive(line: string): void {
+		this.lastRx = Date.now();
+		const msg = safe(() => JSON.parse(line) as Json);
+		if (!msg) return;
+		const resolve = this.pending.get(Number(msg.id ?? 0));
+		if (resolve) return resolve(msg.err ? undefined : ((msg.ok as Json) ?? {}), Boolean(msg.err));
+		const item = msg.item as Json | undefined;
+		const cmd = item?.cmd as Json | undefined;
+		if (cmd && this.tern && cmd.op === "form") {
+			// A form answer does not wait behind a command; the rest run one at a time, after a hello answer read with them (EXT req. 29).
+			const resolve = this.forms.get(String(cmd.call));
+			resolve?.(cmd.answer);
+			return this.send("bridge.reply", { n: cmd.n, ...(resolve ? {} : { refused: "the form was already answered" }) });
+		}
+		// Every accepted session answers the read-only `model.resolve`; only a Tern session takes the other commands.
+		if (cmd) return void (this.chain = this.chain.then(() => (this.tern || cmd.op === "model.resolve" ? this.command(cmd) : undefined)));
+		if (item && typeof item.status === "string") this.status(item.status);
+	}
+
+	line(method: string, params: Json, id = 0): string {
+		return `${JSON.stringify({ v: 1, id, method, params })}\n`;
+	}
+
+	send(method: string, params: Json): void {
+		this.wire?.write(this.line(method, params));
+	}
+
+	/** One event, numbered; buffered while disconnected, oldest dropped first (EXT req. 13). */
+	event(kind: string, fields: Json = {}): void {
+		this.seq += 1;
+		const line = this.line("bridge.event", { seq: this.seq, session: this.session, kind, ...fields });
+		if (this.wire) return this.wire.write(line);
+		this.queue.push(line);
+		this.queued += line.length;
+		while (this.queue.length > BUFFER_EVENTS || this.queued > BUFFER_BYTES) {
+			this.queued -= this.queue.shift()?.length ?? 0;
+			this.dropped += 1;
+		}
+	}
+
+	/** A request answered by the hub, or `undefined` on timeout or disconnect. An early hello's explicit error
+	 * is an empty role answer (inert), not an unreachable hub; other requests still fail closed on errors. */
+	request(method: string, params: Json, ms: number, early = false): Promise<Json | undefined> {
+		if (!this.wire || (!early && !this.key)) return Promise.resolve(undefined);
+		const id = this.next++;
+		const { promise, resolve } = Promise.withResolvers<Json | undefined>();
+		const timer = setTimeout(() => this.pending.get(id)?.(undefined), ms);
+		this.pending.set(id, (v, refused) => (this.pending.delete(id), clearTimeout(timer), resolve(refused && early ? {} : v)));
+		this.wire.write(this.line(method, params, id));
+		return promise;
+	}
+
+	timer(fn: () => void, ms: number, repeat: boolean): void {
+		const guarded = () => void safe(fn);
+		const ctx = this.ctx;
+		if (repeat) ctx?.setInterval?.(guarded, ms) ?? setInterval(guarded, ms);
+		else ctx?.setTimeout?.(guarded, ms) ?? setTimeout(guarded, ms);
+	}
+
+	status(text: string | undefined): void {
+		safe(() => this.ctx?.ui?.setStatus?.("cataly", text || undefined));
+	}
+
+	/** Public provenance identifies live integrations; the existing heartbeat also catches delayed MCP registration. */
+	private capabilities(heartbeat = false): void {
+		if (!this.wire || !this.key) return;
+		if (heartbeat && Date.now() - this.lastRx > SILENT_MS) return this.wire.close();
+		const active = new Set(this.pi.getActiveTools());
+		const nonstock = [...new Set(this.pi.getAllTools()
+			.filter(tool => active.has(tool.name) && tool.sourceInfo.source !== "builtin"
+				&& tool.name !== "cataly_lead" && tool.name !== "cataly_lane")
+			.map(tool => tool.name))].sort();
+		const line = this.line("bridge.capabilities", { session: this.session, nonstock });
+		if (line !== this.reportedCapabilities) {
+			this.wire.write(line);
+			this.reportedCapabilities = line;
+		}
+		if (heartbeat) this.send("bridge.ping", {});
+	}
+
+	/** Reapply role visibility on every welcome or switch (EXT req. 17); register each tool only once. */
+	set_tools(answer: Json): void {
+		const pi = this.pi;
+		const tools = this.role !== "none" && Array.isArray(answer.tools) ? (answer.tools as Json[]) : [];
+		const names = tools.map(def => String(def.name ?? "")).filter(Boolean);
+		for (const def of tools.filter(def => def.name)) {
+			const name = String(def.name);
+			if (this.registered.has(name)) continue;
+			this.registered.add(name);
+			// The hub sets each tool's answer deadline (a lane report reads evidence files), and longer ones per op (an answer
+			// waits for its post).
+			const ms = Number(def.timeout_ms) || TOOL_MS, ops = (def.op_timeout_ms ?? {}) as Json;
+			const parameters = (def.parameters ?? { type: "object" }) as ToolDefinition["parameters"];
+			const [label, description] = [String(def.label ?? name), String(def.description ?? "")];
+			// The hub checks every operation, so OMP need not ask (extension API `approval`; a user deny still wins). An
+			// `essential` tool stays a direct call, never a bash command, where the outer bash approval would ask.
+			const approval = { tier: "write", policy: "allow" } as const;
+			const execute: ToolDefinition["execute"] = (callId, params, _s, _u, ctx) => this.tool(name, Number(ops[String((params as Json)?.op)]) || ms, callId, params as Json, ctx);
+			pi.registerTool({ name, label, description, parameters, approval, loadMode: "essential", execute });
+		}
+		this.toolsActive = this.toolsActive.then(() => safe(() => pi.setActiveTools?.([...(pi.getActiveTools?.() ?? []).filter((n: string) => n !== "cataly_lead" && n !== "cataly_lane"), ...names]))).catch(() => undefined);
+	}
+
+	/** Install handlers once; commands wait for role-tool activation so goal mode cannot drop a pending tool. */
+	wire_up(): void {
+		this.wired = true;
+		const pi = this.pi;
+		this.timer(() => this.capabilities(true), HEARTBEAT_MS, true);
+		pi.on("before_agent_start", async (e, ctx) => (await this.barrier(ctx), this.guide(e, ctx)));
+		// Lane and terminal hooks, added only once the hub said they apply (EXT req. 1, 32, 34, 38, 42).
+		if ((this.shell || this.tern) && !this.parent)
+			pi.on("tool_call", (e, ctx) => (this.tern && e.toolName === "ask" ? this.form(e, ctx) : this.shell ? this.veto(e, ctx) : undefined));
+		const guard = (_e: unknown, ctx: Ctx) => this.guard(ctx);
+		if (this.tern) [pi.on("session_before_switch", guard), pi.on("session_before_branch", guard), pi.on("session_before_tree", guard)];
+		pi.on("retry_fallback_applied", e => void (this.fallbackTo = e.to));
+		pi.on("session_stop", (_e, ctx) => this.stop(ctx));
+		pi.on("session_shutdown", (_e, ctx) => this.shutdown(ctx));
+		pi.on("session_branch", (e, ctx) => this.transition("session_branch", e.reason, ctx));
+		pi.on("session_tree", (_e, ctx) => this.transition("session_tree", undefined, ctx));
+		pi.on("turn_start", async (_e, ctx) => void (this.capabilities(), await this.barrier(ctx), this.main(ctx) && this.event("turn_start")));
+		if (this.tern && !this.parent) {
+			pi.on("message_start", (e, ctx) => {
+				if (e.message.role !== "assistant" || !this.canPreview(ctx)) return;
+				this.clearDraft();
+				this.send("bridge.draft", { session: this.session, text: "" });
+			});
+			pi.on("message_update", (e, ctx) => {
+				if (e.message.role !== "assistant" || e.assistantMessageEvent.type !== "text_delta" || !this.canPreview(ctx)) return;
+				this.preview(visibleText(e.message.content));
+			});
+		}
+		pi.on("message_end", (e, ctx) => this.message(e, ctx));
+		pi.on("tool_execution_start", (e, ctx) => this.toolStart(e, ctx));
+		pi.on("tool_execution_end", (e, ctx) => this.toolEnd(e, ctx));
+		pi.on("tool_execution_update", (e, ctx) => this.toolUpdate(e, ctx));
+		// The main agent's events the hub follows, each with the fields it reads; payloads differ across OMP versions.
+		const dialog = (e: Json) => ({ call: e.toolCallId ?? e.reviewId, tool: e.toolName, choice: e.choice });
+		const goal = (e: Json) => ({ status: (e.goal as Json)?.status ?? e.status, objective: (e.goal as Json)?.objective ?? e.objective });
+		const forwards: [string, (e: Json) => Json][] = [
+			...["agent_start", "turn_end", "session_compact", ...(this.tern ? ["session_clear"] : [])].map((k): [string, (e: Json) => Json] => [k, () => ({})]),
+			["agent_end", e => ({ will_continue: e.willContinue ?? e.yielded, awaiting: e.awaitingAsyncWork })],
+			["goal_updated", goal],
+			...["tool_approval_requested", "tool_approval_resolved", "plan_review_requested", "plan_review_resolved"].map((k): [string, (e: Json) => Json] => [k, dialog]),
+		];
+		const on = pi.on as unknown as (event: string, handler: (e: Json, ctx: Ctx) => unknown) => void;
+		for (const [kind, fields] of forwards) on(kind, (e, ctx) => {
+			if (!this.main(ctx)) return;
+			if (kind === "agent_end" || kind === "session_clear") this.clearDraft();
+			this.event(kind, fields(e));
+		});
+	}
+
+	main(ctx: Ctx): boolean {
+		return this.role !== "none" && ctx?.agent?.kind !== "sub";
+	}
+
+	async transition(kind: string, reason: string | undefined, ctx: Ctx): Promise<void> {
+		if (!this.main(ctx)) return;
+		this.clearDraft();
+		await this.consider(ctx, { reason: kind });
+		if (!this.main(ctx)) return;
+		this.changing = 0;
+		this.calls.clear();
+		this.event(kind, { file: this.file(), reason });
+		this.capabilities();
+	}
+
+	/** A user's switch, branch or tree move (EXT req. 31; PATCH-01 rules 6-7): cancelled while a hub command is
+	 * applied, else marked changing until its after-event or 10 s, when the current session is reported. */
+	guard(ctx: Ctx): Json | undefined {
+		if (!this.main(ctx)) return;
+		if (this.applying > 0) {
+			safe(() => ctx?.ui?.notify?.("Cataly is applying a remote command; switch again in a moment.", "warning"));
+			return { cancel: true };
+		}
+		this.observeThinking(ctx); // Retain the latest change before a fork can drop its journal entry.
+		const mark = (this.changing = Date.now());
+		this.timer(() => {
+			if (this.changing !== mark) return;
+			void this.transition("session_current", undefined, ctx);
+		}, CHANGE_MS, false);
+	}
+
+	/** One hub command (EXT req. 25-31), answered with `bridge.reply`. A command for another
+	 * session, or during a user's session change, is refused "not current" without calling OMP. */
+	async command(c: Json): Promise<void> {
+		const current = c.session === this.session && !this.changing;
+		this.applying += Number(current);
+		const out = current ? await this.toolsActive.then(() => this.run(c, this.ctx)).catch(e => c.op === "model.resolve"
+			? { model_unverified: `OMP could not resolve the model ${c.selector}: ${e?.message ?? e}` } : { refused: String(e?.message ?? e) }) : { refused: "not current" };
+		this.applying -= Number(current);
+		this.send("bridge.reply", { n: c.n, ...out });
+	}
+
+	async run(c: Json, ctx: Ctx): Promise<Json> {
+		const idle = Boolean(ctx?.isIdle?.());
+		if (c.op === "state") return { ...this.facts(ctx), session: this.session, file: this.file() };
+		if (c.op === "deliver") return this.deliver(c, idle);
+		if (c.op === "interrupt") return idle ? { idle: true } : (ctx.abort(), {});
+		if (c.op === "shutdown") return !idle && !c.force ? { refused: "busy: a turn is running" } : (ctx.shutdown(), {});
+		if (c.op === "model.resolve" || c.op === "model") {
+			const changing = c.op === "model";
+			if (changing && !idle) return { refused: "a turn is running" };
+			const selector = String((changing ? c.model : c.selector) ?? "");
+			const model = ctx.models.resolve(selector);
+			if (!model) return { model_unverified: `OMP does not know the model ${selector}` };
+			const selection = { provider: model.provider, id: model.id, upstream: upstreamOf(model) ?? null };
+			if (!changing) {
+				const catalog = safe(() => ctx.models.list());
+				const rows = catalog?.filter(entry => entry.provider === selection.provider && entry.id === selection.id);
+				return { ...this.liveModelFacts(ctx), model_resolution: { version: MODEL_RESOLUTION, ...selection,
+					catalog_upstream: rows?.length === 1 ? upstreamOf(rows[0]) ?? null : undefined,
+					route_collision: Boolean(selection.upstream && catalog?.some(entry => modelId(entry) === `${modelId(model)}@${selection.upstream}`)) } };
+			}
+			if (c.file !== this.file() || c.provider !== selection.provider || c.id !== selection.id || c.upstream !== selection.upstream) return { refused: "OMP's model resolution changed" };
+			if (selection.upstream && typeof ctx.models.current !== "function") return { refused: "OMP does not expose the active model's upstream" };
+			if ((await this.pi.setModel(model)) === false) return { refused: "OMP did not set the model" };
+			const live = this.liveModelFacts(ctx);
+			if (typeof c.thinking !== "string" || live.model !== modelId(model) || (live.upstream ?? null) !== selection.upstream) return live;
+			// Both supported stock runtimes accept auto despite the narrower SDK type.
+			this.pi.setThinkingLevel(c.thinking as Parameters<Pi["setThinkingLevel"]>[0]);
+			return this.liveModelFacts(ctx);
+		}
+		if (c.op === "goal") {
+			if (!ctx?.sessionModes) return { refused: "goal control needs OMP's TUI session modes" };
+			const done = await ctx.sessionModes.set({ mode: "goal", action: c.action, objective: c.objective } as Parameters<typeof ctx.sessionModes.set>[0]);
+			return done?.ok === false ? { refused: `${done.code}: ${done.message}` } : this.facts(ctx);
+		}
+		return { refused: `unknown command ${c.op}` };
+	}
+
+	/** Deliver (EXT req. 25, 29): a custom message carrying the delivery ID (wake), or a steer of
+	 * the running turn; a repeated ID returns the first outcome without calling OMP again. */
+	async deliver(c: Json, idle: boolean): Promise<Json> {
+		const [id, text] = [String(c.id ?? ""), String(c.text ?? "")];
+		const key = `${c.mode}\n${text}`;
+		const seen = this.delivered.get(id);
+		if (seen) return seen.key === key ? seen.out : { refused: "this delivery ID came with other text" };
+		let out: Json = { sent: true };
+		if (c.mode !== "steer") {
+			const message = { customType: DELIVERY, content: text, display: true, details: { delivery: id } };
+			await this.pi.sendMessage(message, { triggerTurn: true, deliverAs: "followUp" });
+		} else if (idle) out = { refused: "no running turn to steer" };
+		else await this.pi.sendUserMessage(text, { deliverAs: "steer" });
+		this.delivered.set(id, { key, out });
+		if (this.delivered.size > IDS_KEPT) this.delivered.delete(this.delivered.keys().next().value ?? "");
+		return out;
+	}
+
+	/** Form interception (EXT req. 42): the hub may mirror the ask tool's questions; the local dialog
+	 * stays usable, the first answer wins and the other is withdrawn. */
+	async form(e: ToolCallEvent, ctx: Ctx): Promise<ToolCallEventResult | undefined> {
+		const ask = ctx?.ui?.askDialog;
+		if (!this.main(ctx) || typeof ask !== "function") return;
+		const call = String(e.toolCallId ?? "");
+		const offer = await this.request("bridge.form", { session: this.session, call, input: e.input }, TOOL_MS);
+		if (!offer?.mirrored) return;
+		const local = new AbortController();
+		const forms = Promise.withResolvers<unknown>();
+		this.forms.set(call, forms.resolve);
+		const remote = forms.promise.then(answer => ({ by: "the web app", answer }));
+		const questions = (e.input as Json)?.questions as ExtensionAskDialogQuestion[];
+		const here = Promise.resolve(safe(() => ask.call(ctx.ui, questions, { signal: local.signal })))
+			.catch(() => undefined)
+			.then(answer => ({ by: "the terminal", answer }));
+		const won = await Promise.race([here, remote]);
+		this.forms.delete(call);
+		local.abort();
+		this.event("form_closed", { call, by: won.by });
+		if (won.answer === undefined) return { block: true, reason: "The user dismissed the question." };
+		return { block: true, reason: `The user answered (at ${won.by}): ${JSON.stringify(won.answer)}` };
+	}
+
+	/** Shell and spawn calls (EXT req. 32-35): the hub judges their facts; no answer blocks. */
+	async veto(e: ToolCallEvent, ctx: Ctx): Promise<ToolCallEventResult | undefined> {
+		const tool = String(e.toolName ?? "");
+		if (tool !== "bash" && tool !== "task") return undefined;
+		const file = this.file();
+		const saved = tool === "task" && file !== "" && (await Bun.file(file).exists());
+		const command = (e.input as Json | undefined)?.command;
+		const params = { session: this.session, agent: ctx?.agent?.id, call: e.toolCallId, tool, command, saved };
+		const answer = await this.request("bridge.shell", params, SHELL_MS);
+		if (answer?.allow) return undefined;
+		return { block: true, reason: String(answer?.reason || "No command ran: Cataly did not answer within 2 s. Report a blocker (kind waiting).") };
+	}
+
+	/** Model barrier (EXT req. 38-39): the hub judges what OMP runs; a hold or no answer aborts. */
+	async barrier(ctx: Ctx): Promise<void> {
+		if (!this.pin || ctx?.agent?.kind === "sub") return;
+		const facts = { session: this.session, ...this.liveModelFacts(ctx), fallback: this.fallbackTo };
+		const answer = await this.request("bridge.model", facts, SHELL_MS);
+		if (!answer?.allow) safe(() => ctx?.abort?.());
+	}
+
+	/** Appends the hub's guidance once to the prompt list OMP passes in (EXT req. 36). */
+	guide(e: BeforeAgentStartEvent, ctx: Ctx): BeforeAgentStartEventResult | undefined {
+		const prompt: unknown = e.systemPrompt;
+		if (!this.main(ctx) || !this.guidance || !Array.isArray(prompt) || prompt.includes(this.guidance)) return;
+		return prompt.every(b => typeof b === "string") ? { systemPrompt: [...prompt, this.guidance] } : undefined;
+	}
+
+	private canPreview(ctx: Ctx): boolean {
+		return this.tern && this.role === "lead" && this.main(ctx) && !!this.wire
+			&& !this.connecting && !this.shutting && !this.switchTo && ctx.sessionManager.getSessionId() === this.session;
+	}
+
+	private clearDraft(): void {
+		clearTimeout(this.draftTimer);
+		this.draftTimer = undefined;
+		this.draftPending = undefined;
+		this.draftNext = 0;
+	}
+
+	/** Send the first fragment immediately, then at most one latest snapshot per 50 ms. */
+	private preview(visible: VisibleText): void {
+		if (!visible.text) return;
+		this.draftPending = visible;
+		if (this.draftTimer !== undefined) return;
+		const flush = () => {
+			const latest = this.draftPending;
+			this.draftTimer = undefined;
+			this.draftPending = undefined;
+			if (!latest || !this.canPreview(this.ctx)) return;
+			this.draftNext = performance.now() + 50;
+			this.send("bridge.draft", { session: this.session, ...latest });
+		};
+		const wait = this.draftNext - performance.now();
+		if (wait > 0) this.draftTimer = setTimeout(flush, wait);
+		else flush();
+	}
+
+	/** Messages, with the delivery ID of a delivered custom message as its receipt (EXT req. 27). */
+	message(e: MessageEndEvent, ctx: Ctx): void {
+		if (!this.main(ctx)) return;
+		const ev = e as unknown as Json;
+		const m = (ev.message ?? ev) as Json;
+		const role = String(m.role ?? "");
+		if (role !== "user" && role !== "assistant" && !(role === "custom" && m.display)) return;
+		if (role === "assistant") this.clearDraft();
+		const visible = visibleText(m.content);
+		const stop = m.stopReason as string | undefined;
+		if (role === "assistant") this.lastAnswer = visible.text.trim() !== "" && stop === "stop";
+		const delivery = (m.details as Json | undefined)?.delivery;
+		const receipt = delivery ? { delivery, file: this.file() } : {};
+		this.event("message_end", { role, ...visible, stop, entry: ev.entryId ?? m.id, at: m.timestamp, ...receipt });
+	}
+
+	toolStart(e: ToolExecutionStartEvent, ctx: Ctx): void {
+		if (!this.main(ctx)) return;
+		const id = String(e.toolCallId ?? "");
+		const tool = String(e.toolName ?? "");
+		const seen = this.calls.get(id);
+		const command = tool === "bash" ? String((e.args as Json | undefined)?.command ?? "").slice(0, TEXT_CUT) : undefined;
+		if (seen) seen.starts += 1;
+		else this.calls.set(id, { tool, cwd: String(ctx.cwd ?? ""), starts: 1, command });
+		if (this.calls.size > CALLS_KEPT) this.calls.delete(this.calls.keys().next().value ?? "");
+		this.event("tool_execution_start", { call: id, tool, cwd: ctx.cwd });
+	}
+
+	toolEnd(e: ToolExecutionEndEvent, ctx: Ctx): void {
+		if (!this.main(ctx)) return;
+		const id = String(e.toolCallId ?? "");
+		const call = this.calls.get(id);
+		const result = e.result as Json | undefined;
+		// OMP backgrounds a long call and ends it at once with `details.async.state: "running"`: no result yet (EVR req. 11).
+		const async = (result?.details as Json | undefined)?.async as Json | undefined;
+		const running = async?.state === "running";
+		if (call) [call.error, call.running] = [Boolean(e.isError), running];
+		if (call) call.fingerprint = running ? undefined : fingerprint(call.tool, result);
+		const [job, state] = [async?.jobId, async?.state];
+		this.event("tool_execution_end", { call: id, tool: e.toolName, error: Boolean(e.isError), job, state });
+	}
+
+	/** A backgrounded call's job settles in a later update for the same call (EXT req. 23): completed gives the final
+	 * result's fingerprint; failed or cancelled marks the call as an error. Earlier frames and other calls change nothing. */
+	toolUpdate(e: ToolExecutionUpdateEvent, ctx: Ctx): void {
+		if (!this.main(ctx)) return;
+		const id = String(e.toolCallId ?? "");
+		const call = this.calls.get(id);
+		const result = e.partialResult as Json | undefined;
+		const async = (result?.details as Json | undefined)?.async as Json | undefined;
+		if (!call?.running || !async || async.state === "running") return;
+		[call.running, call.error] = [false, async.state !== "completed"];
+		// Job bookkeeping is not part of the foreground result's evidence identity.
+		const { async: _, ...details } = result?.details as Json;
+		call.fingerprint = call.error ? undefined : fingerprint(call.tool, { ...result, details });
+		this.event("tool_job_end", { call: id, tool: e.toolName, job: async.jobId, state: async.state });
+	}
+
+	/** Forwards one tool call with its recorded call facts (EXT req. 18, 21-22); the hub judges them. */
+	async tool(name: string, ms: number, callId: string, params: Json, ctx: Ctx): Promise<AgentToolResult> {
+		if (!this.main(ctx) || name !== `cataly_${this.role}`) throw new Error(`${name} is not available in this session.`);
+		const facts = Array.isArray(params?.calls) ? params.calls.slice(0, 64).map(raw => {
+			const call = this.calls.get(String(raw));
+			return call ? { call: String(raw), seen: true, ...call, ambiguous: call.starts > 1 } : { call: String(raw), seen: false };
+		}) : undefined;
+		const call = { session: this.session, agent: ctx?.agent?.id, call: callId, tool: name, input: params };
+		const answer = await this.request("bridge.tool", { ...call, facts }, ms);
+		if (!answer) throw new Error(`Cataly did not answer in time: ${UNSURE}`);
+		const text = String(answer.text ?? "");
+		if (answer.error) throw new Error(text);
+		return { content: [{ type: "text", text }] };
+	}
+
+	/** Stop gate (EXT req. 41): continue once with the hub's reminder; otherwise stop. */
+	async stop(ctx: Ctx): Promise<SessionStopEventResult | undefined> {
+		if (!this.main(ctx) || this.role !== "lead") return undefined;
+		const answer = await this.request("bridge.stop", { session: this.session, answered: this.lastAnswer }, STOP_MS);
+		this.lastAnswer = false;
+		const context = answer?.context;
+		return typeof context === "string" && context ? { continue: true, additionalContext: context } : undefined;
+	}
+
+	async shutdown(ctx: Ctx): Promise<void> {
+		if (ctx?.agent?.kind === "sub" && !this.parent) return; // a subagent's own bridge closes for it
+		this.clearDraft();
+		if (!this.parent) this.event("session_shutdown");
+		this.shutting = true;
+		if (this.wire) await Bun.sleep(SHUTDOWN_MS / 10);
+		void (this.wire?.close(), (this.wire = undefined));
+	}
+}
+
+/** The factory: two handlers, nothing else, until the hub accepts the session (EXT req. 1). */
+export function bridge(pi: Pi, deps: Deps): Bridge {
+	const b = new Bridge(pi, deps);
+	pi.on("session_start", (_e, ctx) => b.consider(ctx));
+	pi.on("session_switch", (e, ctx) => b.consider(ctx, { reason: e.reason }));
+	return b;
+}
+
+export default function cataly(pi: Pi): void {
+	bridge(pi, { env: process.env, connect: unixConnect, uid: () => process.getuid?.() ?? 0 });
+}

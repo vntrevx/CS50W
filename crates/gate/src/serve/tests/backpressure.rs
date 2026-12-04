@@ -10,8 +10,9 @@ use super::*;
 
 type Browser = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-const FLOOD_METHOD: &str = "fixture.flood";
-const ECHO_METHOD: &str = "fixture.echo";
+/// Browser-surface methods the fixture hub answers however a test needs.
+const FLOOD_METHOD: &str = "status";
+const ECHO_METHOD: &str = "events.since";
 /// Stream items in one fixture reply. The kernel socket buffer holds far less than the whole
 /// stream, so the writer cannot finish while the relay is blocked on a full queue.
 const STREAM_ITEMS: usize = 40;
@@ -34,18 +35,23 @@ async fn send(ws: &mut Browser, id: u64, method: &str, params: Value) -> TestRes
 }
 
 #[tokio::test]
-async fn maximum_size_browser_request_and_hub_stream_item_are_relayed() -> TestResult {
+async fn largest_browser_message_and_maximum_size_hub_stream_item_are_relayed() -> TestResult {
     let (h, hub) = harness_with_hub(Exposure::Tailnet).await?;
     let mut ws = paired(&h).await?;
 
+    // The longest message the browser surface admits reaches the hub unchanged; one byte more
+    // is refused by the gate without a hub call.
+    let mut over = Request::new(16, "lead.send", json!({"text": "a".repeat(proto::web::LEAD_TEXT_MAX + 1)}));
+    ws.send(ClientMessage::Text(over.encode()?.into())).await?;
+    let refused = HubResponse::decode(&next_text(&mut ws).await?)?;
+    assert!(matches!(&refused.reply, Reply::Err(e) if e.code == "bad_request"), "{refused:?}");
+    assert_eq!(refused.id, 16);
+
     let id = 17;
-    let mut request = Request::new(id, ECHO_METHOD, json!({"text": "á"}));
-    request.params["text"] = json!(format!(
-        "á{}",
-        "a".repeat(MAX_LINE - request.encode()?.len())
-    ));
+    over.id = id;
+    over.params["text"] = json!(format!("á{}", "a".repeat(proto::web::LEAD_TEXT_MAX - 2)));
+    let request = over;
     let line = request.encode()?;
-    assert_eq!(line.len(), MAX_LINE);
     tokio::time::timeout(
         Duration::from_secs(5),
         ws.send(ClientMessage::Text(line.into())),
@@ -93,7 +99,7 @@ async fn an_oversized_hub_line_errors_its_request_and_the_browser_keeps_working(
     let (h, hub) = harness_with_hub(Exposure::Tailnet).await?;
     let mut ws = paired(&h).await?;
 
-    send(&mut ws, 7, FLOOD_METHOD, json!({"mode": "oversize"})).await?;
+    send(&mut ws, 7, FLOOD_METHOD, json!({})).await?;
     let (stream, _) = tokio::time::timeout(Duration::from_secs(5), hub.accept()).await??;
     let (read, mut write) = stream.into_split();
     let mut fixture_lines = BufReader::new(read).lines();
@@ -136,14 +142,14 @@ async fn an_oversized_hub_line_errors_its_request_and_the_browser_keeps_working(
     drop(fixture_lines);
 
     // The refusal belongs to the flooded request only: the same browser still reaches the hub.
-    send(&mut ws, 8, ECHO_METHOD, json!({"after": "oversize"})).await?;
+    send(&mut ws, 8, ECHO_METHOD, json!({"after": 7})).await?;
     let (stream, _) = tokio::time::timeout(Duration::from_secs(5), hub.accept()).await??;
     let mut fixture = BufReader::new(stream);
     let mut line = String::new();
     fixture.read_line(&mut line).await?;
     let request = Request::decode(&line)?;
     assert_eq!((request.id, request.method.as_str()), (8, ECHO_METHOD));
-    assert_eq!(request.params, json!({"after": "oversize"}));
+    assert_eq!(request.params, json!({"after": 7}));
     let ok = json!({"v": VERSION, "id": 8, "ok": {"echo": true}});
     fixture
         .get_mut()

@@ -2,6 +2,7 @@ mod backpressure;
 mod embedded;
 mod lead_watch;
 mod static_web;
+mod surface;
 
 use super::*;
 use axum::http::{HeaderValue, StatusCode};
@@ -71,6 +72,15 @@ async fn harness_with_follow(
     exposure: Exposure,
     follow: Option<Follow>,
 ) -> TestResult<(Harness, UnixListener)> {
+    // The test process is the browser; its own placement is not what these tests exercise.
+    harness_with_proof(exposure, follow, Proof::Fixed(true)).await
+}
+
+async fn harness_with_proof(
+    exposure: Exposure,
+    follow: Option<Follow>,
+    proof: Proof,
+) -> TestResult<(Harness, UnixListener)> {
     let dir = tempfile::tempdir()?;
     let socket = dir.path().join("hub.sock");
     let hub = UnixListener::bind(&socket)?;
@@ -93,7 +103,7 @@ async fn harness_with_follow(
     };
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let app = router(addr, Config { socket, tokens }, mode, follow)?;
+    let app = router(addr, Config { socket, tokens }, mode, follow, proof)?;
     tokio::spawn(serve_listener(listener, app));
     Ok((Harness { dir, addr, token }, hub))
 }

@@ -20,8 +20,13 @@ serde_json.workspace = true
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3.107", features = [
-    "BinaryType", "CharacterData", "CloseEvent", "Crypto", "Document", "Element", "Event",
-    "EventTarget", "HtmlButtonElement", "HtmlCollection", "HtmlElement", "HtmlInputElement",
-    "HtmlTextAreaElement", "Location", "MessageEvent", "Node", "RequestCache", "RequestMode",
-    "RequestRedirect", "Storage", "Text", "WebSocket", "Window",
+    "AudioBuffer", "AudioBufferSourceNode", "AudioContext", "AudioDestinationNode", "AudioNode",
+    "AudioParam", "AudioProcessingEvent", "AudioScheduledSourceNode", "BaseAudioContext",
+    "BinaryType", "Blob", "BlobPropertyBag", "CharacterData", "CloseEvent", "Crypto", "Document",
+    "DomParser", "Element", "Event", "EventTarget", "HtmlAnchorElement", "HtmlButtonElement",
+    "HtmlCollection", "HtmlElement", "HtmlFormElement", "HtmlInputElement", "HtmlOptionElement",
+    "HtmlSelectElement", "HtmlTextAreaElement", "Location", "MediaDevices", "MediaStream",
+    "MediaStreamAudioSourceNode", "MediaStreamConstraints", "MediaStreamTrack", "MessageEvent",
+    "Navigator", "Node", "NodeList", "RequestCache", "RequestMode", "RequestRedirect",
+    "ScriptProcessorNode", "Storage", "SupportedType", "Text", "Url", "WebSocket", "Window",
 ] }

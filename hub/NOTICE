@@ -1,0 +1,15 @@
+Cataly Web
+Copyright (c) 2026 vntrevx and the Cataly contributors
+
+Cataly Web (github.com/vntrevx/CS50W) is distributed independently of Cataly
+(github.com/vntrevx/Cataly). Its hub, command line and OMP extension in hub/ are derived from
+Cataly at commit 8ef1e227cb66b63e7e272b2bf2555bb1e8965cb0 and changed here. Cataly Web releases
+are signed with Cataly Web's own release key and carry their own names (cataly-web-*); they are
+not Cataly releases.
+
+Cataly is licensed under the MIT License; see LICENSE for the full terms. Releases of Cataly up to
+and including 0.2.10 were published under AGPL-3.0-only and stay available under that licence.
+Cataly Web is licensed under the same MIT License.
+
+Third-party components are licensed under their own terms; see THIRD-PARTY-NOTICES-<target>.txt in
+the release folder.

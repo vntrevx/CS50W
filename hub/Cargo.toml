@@ -1,0 +1,101 @@
+[workspace]
+members = [".", "crates/voice"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+
+[package]
+name = "cataly"
+version = "0.2.10"
+description = "Cataly hub, CLI and job engine"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cataly"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+# Browser voice calls (DESIGN 5.2, 10.1): libopus and the WebRTC provider link only into builds with it.
+voice = ["dep:cataly-voice"]
+
+[dependencies]
+cataly-voice = { path = "crates/voice", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+http-body-util = { version = "0.1.5", default-features = false }
+hyper = { version = "1.12", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+# `unicode-perl` and `unicode-case`: owner patterns and stream filters use `\d`, `\w`, `\s`, `\b` and
+# `(?i)`, which the regex crate refuses without them.
+regex = { version = "1.13", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
+ring = { version = "0.17.14", default-features = false }
+rusqlite = { version = "0.41.1", default-features = false, features = ["bundled", "backup", "cache"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "termios"] }
+serde = { version = "1.0.229", default-features = false, features = ["std", "derive", "rc"] }
+serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+# `io-std`: worker mode speaks its stream on stdin and stdout (docs/design/workers.md 2.2).
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "process", "time", "signal", "sync", "io-util", "io-std", "macros"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+toml = { version = "0.9.12", default-features = false, features = ["std", "parse", "serde"] }
+toml_parser = { version = "1.1.6", default-features = false, features = ["std"] }
+unicode-width = { version = "0.2.2", default-features = false }
+webpki-roots = { version = "1.0.12", default-features = false }
+
+# Host memory and load read in process: a spawned `sysctl` can miss its deadline under load and
+# leave admission without a memory figure.
+[target.'cfg(target_os = "macos")'.dependencies]
+sysctl = { version = "0.7.1", default-features = false }
+
+[dev-dependencies]
+# Dev-only paused time for startup-deadline tests; resolver 3 excludes it from product builds.
+tokio = { version = "1.54.1", default-features = false, features = ["test-util"] }
+hyper = { version = "1.12", default-features = false, features = ["server", "http1"] }
+# The fake realtime server of the voice tests, whose WebRTC side speaks Opus over str0m (crates the
+# voice build already links; dev-only, never in the product).
+audiopus = { version = "0.3.0-rc.0", default-features = false, features = ["coder"] }
+audiopus_sys = { version = "0.2.2", default-features = false, features = ["static"] }
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
+# The setup tests run `cataly setup` under a pseudo-terminal, as the owner does (the product's own
+# rustix, with its pty feature for tests only).
+rustix = { version = "1.1.6", default-features = false, features = ["std", "pty"] }
+
+[profile.release]
+panic = "unwind"
+codegen-units = 1
+lto = "fat"
+strip = "symbols"
+
+# These crates parse the owner's configuration, including the spans used to edit a lead model.
+[profile.release.package.toml]
+opt-level = "s"
+
+[profile.release.package.toml_parser]
+opt-level = "s"

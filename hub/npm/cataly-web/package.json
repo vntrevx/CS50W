@@ -1,0 +1,13 @@
+{
+	"name": "@vntrevx/cataly-web-TARGET",
+	"version": "0.0.0-source",
+	"description": "Cataly Web: the Cataly hub with its browser workspace, for one platform. Installed from a signed release file, never from a registry",
+	"license": "MIT",
+	"private": true,
+	"homepage": "https://github.com/vntrevx/CS50W",
+	"bin": {
+		"cataly": "cataly"
+	},
+	"files": ["cataly", "cataly.ts", "public", "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt"],
+	"preferUnplugged": true
+}

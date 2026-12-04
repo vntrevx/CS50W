@@ -1,0 +1,88 @@
+# Cataly configuration. Check it with `cataly config check`; apply it with
+# `cataly config reload`. Jobs and destinations go below.
+
+[hub]
+log_level = "info"
+
+[omp]
+path = "/home/owner/.bun/bin/omp"
+
+[lead]
+model = "anthropic/claude-opus-5-5"
+
+[discord]
+guild = "1500000000000000001"
+owner = "900000000000000002"
+channels = ["1500000000000000003", "1500000000000000004"]
+remote_approvals = true
+home = "1500000000000000003"
+
+[destinations.cataly-ops]
+kind = "discord"
+channel = "1500000000000000005"
+
+[jobs.home]
+kind = "backup"
+dir = "/home/owner/.local/state/cataly"
+remote = "origin"
+branch = "main"
+name = "owner"
+email = "owner@users.noreply.github.com"
+include_cataly = true
+every = "30m"
+destinations = ["cataly-ops"]
+
+# Owner's PRs and notifications on a watched project.
+[jobs.github]
+kind = "github"
+every = "3m"
+repos = [{ repo = "example/project", authors = ["owner"] }]
+notifications = true
+login = "owner"
+destinations = ["cataly-ops"]
+
+# Usage bands 70/85/95 %; new sessions wait from 85 %.
+[jobs.quota]
+kind = "quota"
+levels = [70, 85, 95]
+destinations = ["cataly-ops"]
+
+[jobs.health]
+kind = "health"
+strikes = 2
+destinations = ["cataly-ops"]
+
+# Google Search Console mail (read-only search).
+[jobs.search-console]
+kind = "items"
+argv = ["/home/owner/.config/cataly/bin/search-console-mail"]
+cwd = "/home/owner"
+every = "30m"
+destinations = ["cataly-ops"]
+templates = { "items.new" = "Search Console: {title}" }
+
+[jobs.pressure]
+kind = "pressure"
+alert_load = 150
+ready_load = 80
+min_free_memory = 20
+min_free_disk_gb = 50
+max_sessions = 20
+destinations = ["cataly-ops"]
+
+[voice]
+enabled = true
+voice_channel = "1500000000000000006"
+text_channel = "1500000000000000003"
+speech_model = "gpt-live-1"
+backend_model = "gpt-5.6-luna"
+summary_model = "gpt-6-luna"
+voice = "marin"
+backend_prices = { input = 0.25, cached_input = 0.025, cache_write = 0.3, output = 2.0 }
+summary_prices = { input = 0.25, cached_input = 0.025, cache_write = 0.3, output = 2.0 }
+search_price = 0.01
+speech_price_per_minute = 0.06
+zone = "Asia/Seoul"
+daily_minutes = 60
+spending_cap_usd = 100.0
+key_file = "/home/owner/.omp/agent/openai-api-key"

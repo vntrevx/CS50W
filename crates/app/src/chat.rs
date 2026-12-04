@@ -1,7 +1,7 @@
-//! Lead RPC payloads and the browser's view of one Lead session.
+//! Lead RPC payloads and the browser's view of one Lead session. The conversation itself is the
+//! web inbox room's posts; the Lead stream supplies its status and the reply still being written.
 
 use super::{LeadState, Workspace};
-use crate::transcript::{ChatMessage, Role};
 use proto::gate::LEAD_STATUS;
 use proto::lead::{Phase, SessionKey, SessionState, StatusView};
 use serde::Deserialize;
@@ -109,11 +109,32 @@ pub(super) struct EventPage {
 }
 
 /// The assistant message still being written, sent only with a page that reaches the
-/// session's last event. Its ID is unique within that session's ring.
+/// session's last event. Its ID is unique within that session's ring. `message` names the owner
+/// post (`web:<room>/<id>`) it answers only when the hub could prove which one it is.
 #[derive(Deserialize)]
 pub(super) struct Draft {
     id: u64,
     text: String,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+impl Draft {
+    /// Whether this draft is proven to answer an owner message shown in the room on screen.
+    fn answers_shown(&self, workspace: &Workspace) -> bool {
+        let Some((room, id)) = self
+            .message
+            .as_deref()
+            .and_then(|m| m.strip_prefix("web:"))
+            .and_then(|m| m.rsplit_once('/'))
+        else {
+            return false;
+        };
+        room == workspace.board.room
+            && id
+                .parse::<i64>()
+                .is_ok_and(|id| id > 0 && workspace.messages.has_owner_post(id))
+    }
 }
 
 #[derive(Deserialize)]
@@ -122,7 +143,6 @@ enum Event {
     Message {
         role: String,
         text: String,
-        truncated: bool,
         /// The draft this final message replaces.
         draft_id: Option<u64>,
     },
@@ -133,7 +153,6 @@ enum Event {
 #[derive(Default)]
 pub(super) struct History {
     key: Option<SessionKey>,
-    conversation: Option<String>,
     after: u64,
     /// The draft shown as the transcript's preview row.
     preview: Option<u64>,
@@ -201,7 +220,7 @@ impl History {
         &mut self,
         workspace: &mut Workspace,
         status: StatusView,
-        mut page: EventPage,
+        page: EventPage,
         draft: Option<Box<Draft>>,
     ) -> Result<(), &'static str> {
         if !page.events.is_empty()
@@ -220,11 +239,6 @@ impl History {
         };
         let reached = page.events.last().map(|(number, _)| *number);
         self.status(workspace, status);
-        // A reconnected stream starts from the retained ring. Its expired prefix is not a new
-        // gap if this browser had already read up to the first retained event.
-        if let Some((first, _)) = page.events.first() {
-            page.missed &= *first > self.after.saturating_add(1);
-        }
         self.append(workspace, page);
         // The hub sends a draft only with a page reaching the session's last event, where its
         // absence ends the preview. A catch-up page leaves the preview to the page that does.
@@ -246,10 +260,16 @@ impl History {
 
     fn preview(&mut self, workspace: &mut Workspace, draft: Option<Draft>) {
         match draft {
-            // A draft lagging its own final message is not shown again.
-            Some(Draft { id, text }) if self.settled != Some(id) && !text.trim().is_empty() => {
-                self.preview = Some(id);
-                workspace.messages.preview(text);
+            // Only a draft proven to answer an owner message of the shown room streams here; a
+            // lagging copy of a settled draft is not shown again. Without proof the room's
+            // answer post is the reply the page shows.
+            Some(draft)
+                if self.settled != Some(draft.id)
+                    && !draft.text.trim().is_empty()
+                    && draft.answers_shown(workspace) =>
+            {
+                self.preview = Some(draft.id);
+                workspace.messages.preview(&draft.text);
                 workspace.messages.scroll_after_update();
             }
             _ => self.end_preview(workspace),
@@ -260,6 +280,9 @@ impl History {
         workspace.lead = lead_state(&view);
         workspace.read_notice = view.notice;
         workspace.model = None;
+        workspace
+            .messages
+            .set_idle(!matches!(workspace.lead, LeadState::Working));
         let snapshot = match view.session {
             Some(snapshot) if !matches!(view.phase, Phase::Asleep) => snapshot,
             // No running session is writing a message.
@@ -269,17 +292,6 @@ impl History {
             }
         };
         workspace.model = snapshot.model;
-        if let Some(id) = &snapshot.key.session_id
-            && self.conversation.as_ref() != Some(id)
-        {
-            if self.conversation.is_some() {
-                workspace.messages.clear();
-                self.preview = None;
-                workspace.history_missed = false;
-                workspace.history_truncated = false;
-            }
-            self.conversation = Some(id.clone());
-        }
         if self.key.as_ref() != Some(&snapshot.key)
             || snapshot.last_event.is_some_and(|last| last < self.after)
         {
@@ -292,45 +304,30 @@ impl History {
         (snapshot.last_event != Some(self.after)).then_some(snapshot.key)
     }
 
+    /// Reads the events past the cursor. Final messages only settle the preview: the room's
+    /// answer post, not the event, is the message the history keeps.
     fn append(&mut self, workspace: &mut Workspace, page: EventPage) {
-        workspace.history_missed |= page.missed;
-        let mut appended = false;
         for (number, event) in page.events {
             if number <= self.after {
                 continue;
             }
             self.after = number;
-            // OMP can write user text to its session file without emitting an event.
-            // This browser's own requests are shown at submit and settled by receipts.
             if let Event::Message {
                 role,
                 text,
-                truncated,
                 draft_id,
             } = event
                 && role == "assistant"
             {
                 let settles = self.preview.take_if(|id| draft_id == Some(*id)).is_some();
                 self.settled = draft_id.or(self.settled);
-                let shown = !text.trim().is_empty();
-                match (settles, shown) {
-                    (true, true) => workspace.messages.settle(text),
+                match (settles, text.trim().is_empty()) {
+                    (true, false) => workspace.messages.settle(&text),
                     // A message ending without text leaves nothing behind its preview.
-                    (true, false) => workspace.messages.discard(),
-                    (false, true) => workspace.messages.push(ChatMessage {
-                        role: Role::Assistant,
-                        text,
-                    }),
-                    (false, false) => {}
-                }
-                if shown {
-                    workspace.history_truncated |= truncated;
-                    appended = true;
+                    (true, true) => workspace.messages.discard(),
+                    (false, _) => {}
                 }
             }
-        }
-        if appended {
-            workspace.messages.scroll_after_update();
         }
     }
 }

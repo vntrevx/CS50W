@@ -17,9 +17,29 @@ stage=$(mktemp -d "$parent/.cataly-web.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 cd "$root"
+# Only stamp a signed build with a commit we can actually identify. Local
+# source archives need neither a signing key nor a Git checkout.
+if [ -n "${CATALY_RELEASE_KEY:-}" ]; then
+    if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
+        echo 'a signed release must be built from a clean working tree' >&2
+        exit 1
+    fi
+    CATALY_COMMIT=$(git rev-parse --verify HEAD)
+    export CATALY_COMMIT
+fi
 export CARGO_TARGET_DIR="$stage/target"
 export CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-$root/target/web-build}"
 dx build --locked --package app --web --release
 test -s "$CARGO_TARGET_DIR/dx/app/release/web/public/index.html"
+web_public="$CARGO_TARGET_DIR/dx/app/release/web/public"
+export CARGO_TARGET_DIR="${CATALY_NATIVE_TARGET_DIR:-$root/integrated/target}"
+unset CARGO_BUILD_BUILD_DIR
+cargo build --locked --manifest-path integrated/Cargo.toml --release --bin cataly-web
+"$CARGO_TARGET_DIR/release/cataly-web" extension >"$stage/cataly.ts"
+test -s "$stage/cataly.ts"
 mkdir -- "$dest"
-mv -- "$CARGO_TARGET_DIR/dx/app/release/web/public" "$dest/public"
+mv -- "$web_public" "$dest/public"
+install -m 755 "$CARGO_TARGET_DIR/release/cataly-web" "$dest/cataly-web"
+ln -s cataly-web "$dest/cataly"
+mv -- "$stage/cataly.ts" "$dest/cataly.ts"
+install -m 644 hub/LICENSE hub/NOTICE "$dest/"

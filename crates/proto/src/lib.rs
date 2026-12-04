@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod lead;
+pub mod web;
 
 /// Control protocol major this crate speaks.
 pub const VERSION: u32 = 1;

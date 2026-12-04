@@ -1,10 +1,12 @@
-//! Submit a browser request once and correlate its receipt.
+//! Submit one message to the shown web inbox room and correlate its receipt. An unsettled
+//! request sent again keeps its request ID, so the hub stores it once.
 
-use super::{End, Flight, LeadState, Link, SEND_MS, SEND_UNCERTAIN, Session, Submission, ended};
+use super::{End, Flight, Link, SEND_MS, SEND_UNCERTAIN, Session, Submission, ended};
+use crate::link::workspace::Pending;
+use crate::ops;
 use futures_util::SinkExt;
 use gloo_net::websocket::Message;
 use gloo_timers::future::TimeoutFuture;
-use serde_json::json;
 
 impl Session {
     pub(super) async fn send(&mut self, link: &mut Link<'_>, text: String) -> Result<(), End> {
@@ -16,24 +18,21 @@ impl Session {
                 link.render();
                 return Ok(());
             }
-            if text.trim().is_empty() || !matches!(view.lead, LeadState::Ready | LeadState::Working)
-            {
-                link.finish_send(Some(
-                    "Lead가 요청을 받을 수 있을 때 다시 보내 주세요.".into(),
-                ));
+            if text.trim().is_empty() {
+                link.finish_send(None);
                 return Ok(());
             }
         }
-        let Some(request_id) = request_id() else {
+        let room = link.workspace.board.room.clone();
+        let Some(request_id) = link.workspace.request_for(&text, ops::request_id) else {
             link.finish_send(Some(
                 "브라우저에서 요청 ID를 만들 수 없어 보내지 않았어요.".into(),
             ));
             return Ok(());
         };
-        let (id, line) = match self.line(
-            "lead.send",
-            json!({"text": &text, "request_id": &request_id}),
-        ) {
+        let encoded = ops::send_request(&room, &text, &request_id)
+            .and_then(|(method, params)| self.line(method, params));
+        let (id, line) = match encoded {
             Ok(encoded) => encoded,
             Err(error) => {
                 link.finish_send(Some(error));
@@ -46,7 +45,13 @@ impl Session {
             view.send_notice = None;
             view.update_notice();
             // Shown before the request leaves, marked as sending until its receipt.
-            view.messages.show_sending(text);
+            view.messages.show_sending(request_id.clone(), &text);
+            view.pending = Some(Pending {
+                room,
+                text,
+                request_id: request_id.clone(),
+            });
+            super::super::save_pending(view.pending.as_ref());
             view.messages.scroll_after_update();
         }
         link.render();
@@ -61,14 +66,4 @@ impl Session {
         });
         Ok(())
     }
-}
-
-fn request_id() -> Option<String> {
-    let mut bytes = [0; 16];
-    web_sys::window()?
-        .crypto()
-        .ok()?
-        .get_random_values_with_u8_array(&mut bytes)
-        .ok()?;
-    Some(format!("web-{:032x}", u128::from_be_bytes(bytes)))
 }
