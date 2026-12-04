@@ -54,9 +54,12 @@ pub(super) enum Source {
 pub(crate) enum Proof {
     /// Find the holders and ask the hub (`web.peer`).
     Hub(Arc<Semaphore>),
-    /// Tests whose browser is the test process itself answer without the hub.
+    /// A test may supply an identified local socket; otherwise use the host's real classifier.
     #[cfg(test)]
-    Fixed(bool),
+    Fixed {
+        local_inode: Option<u64>,
+        outside_sessions: bool,
+    },
 }
 
 impl Proof {
@@ -71,7 +74,7 @@ impl Proof {
         let permit = match self {
             Self::Hub(gate) => Some(Arc::clone(gate).try_acquire_owned().ok()?),
             #[cfg(test)]
-            Self::Fixed(_) => None,
+            Self::Fixed { .. } => None,
         };
         let job = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -81,6 +84,10 @@ impl Proof {
     }
 
     pub(super) async fn source(&self, peer: SocketAddr, bound: SocketAddr, tailnet: bool) -> Source {
+        #[cfg(test)]
+        if let Self::Fixed { local_inode: Some(inode), .. } = self {
+            return Source::Local { inode: *inode };
+        }
         self.scan(move || classify_now(peer, bound, tailnet))
             .await
             .unwrap_or(Source::Refused)
@@ -89,8 +96,8 @@ impl Proof {
     /// True when every same-user holder of the socket is placed outside the hub's sessions.
     pub(super) async fn outside_sessions(&self, socket: &Path, inode: u64) -> bool {
         #[cfg(test)]
-        if let Self::Fixed(answer) = self {
-            return *answer;
+        if let Self::Fixed { outside_sessions, .. } = self {
+            return *outside_sessions;
         }
         let check = async {
             let Some(Some(pids)) = self.scan(move || holders(inode)).await else {

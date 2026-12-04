@@ -74,7 +74,8 @@ async fn harness_with_follow(
     follow: Option<Follow>,
 ) -> TestResult<(Harness, UnixListener)> {
     // The test process is the browser; its own placement is not what these tests exercise.
-    harness_with_proof(exposure, follow, Proof::Fixed(true)).await
+    let proof = Proof::Fixed { local_inode: None, outside_sessions: true };
+    harness_with_proof(exposure, follow, proof).await
 }
 
 async fn harness_with_proof(
@@ -270,14 +271,14 @@ async fn unknown_tokens_are_closed_unpaired_even_with_a_login_header() -> TestRe
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn local_marker_needs_a_local_browser_peer_and_is_never_a_tailnet_token() -> TestResult {
     let local = harness(Exposure::Local).await?;
     let origin = format!("http://{}", local.addr);
     let tail = harness(Exposure::Tailnet).await?;
     for (h, headers, allowed) in [
-        (&local, vec![("origin", origin.as_str())], true),
+        // Only Linux identifies the OS user of the real browser socket.
+        (&local, vec![("origin", origin.as_str())], cfg!(target_os = "linux")),
         (&local, vec![], false),
         (
             &tail,

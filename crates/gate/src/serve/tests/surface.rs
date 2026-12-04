@@ -71,7 +71,10 @@ async fn methods_outside_the_surface_are_refused_before_the_hub() -> TestResult 
 #[tokio::test]
 async fn a_session_process_with_a_valid_token_is_closed_unpaired() -> TestResult {
     for exposure in [Exposure::Tailnet, Exposure::Local] {
-        let (h, hub) = harness_with_proof(exposure, None, Proof::Fixed(false)).await?;
+        // This scenario starts *after* the OS has identified a local socket. Otherwise on
+        // macOS the native classifier returns Unverified and never asks the session proof.
+        let proof = Proof::Fixed { local_inode: Some(1), outside_sessions: false };
+        let (h, hub) = harness_with_proof(exposure, None, proof).await?;
         fake_hub(hub);
         let mut ws = hello(&h).await?;
         match tokio::time::timeout(Duration::from_secs(5), ws.next()).await? {
