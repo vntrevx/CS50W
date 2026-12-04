@@ -142,7 +142,7 @@ impl<R: Runtime> Lanes<R> {
         self.pause_locked(rec, rev, by, reason).await
     }
 
-    async fn pause_locked(
+    pub(super) async fn pause_locked(
         &self,
         mut rec: Record,
         rev: Revision,
@@ -416,7 +416,16 @@ impl<R: Runtime> Lanes<R> {
         rec.watch.alerted = false;
         self.save(&rec, Some(rev), Some("claimed completion".into()))
             .await?;
-        let at = crate::jobs::instant_text(close_at);
+        let at = if super::web_actions::owner_review(&rec) {
+            "owner review".to_string()
+        } else {
+            crate::jobs::instant_text(close_at)
+        };
+        let disposition = if super::web_actions::owner_review(&rec) {
+            "awaits the owner's explicit review".to_string()
+        } else {
+            format!("closes at {at} unless the lead objects")
+        };
         self.emit(
             Emit::new(EventKind::LaneClaimed, Severity::Info, true, key)
                 .with("lane", key)
@@ -425,7 +434,7 @@ impl<R: Runtime> Lanes<R> {
         );
         self.tell(
             key,
-            format!("[claim recorded] The lane closes automatically at {at} unless the lead objects. Stay idle."),
+            format!("[claim recorded] The lane {disposition}. Stay idle."),
             Some(format!("claim:{}:{now}", rec.run_id)),
             false,
             true,
@@ -433,9 +442,7 @@ impl<R: Runtime> Lanes<R> {
         .await;
         self.status_word(&rec).await;
         self.nudge.notify_one();
-        Ok(format!(
-            "claim recorded; closes at {at} unless the lead objects"
-        ))
+        Ok(format!("claim recorded; {disposition}"))
     }
 
     /// An objection (LANE req. 55).
@@ -445,7 +452,7 @@ impl<R: Runtime> Lanes<R> {
         self.reject(rec, rev, reasons, "the lead").await
     }
 
-    async fn reject(
+    pub(super) async fn reject(
         &self,
         mut rec: Record,
         rev: Revision,
@@ -482,6 +489,13 @@ impl<R: Runtime> Lanes<R> {
     /// The checks before a close, in order (LANE req. 56): unsent work, live signals, undelivered
     /// messages. `Ok(lines)` to close; `Err(Some(reasons))` objects; `Err(None)` postpones.
     async fn close_checks(&self, rec: &Record) -> Result<Vec<String>, Option<Vec<String>>> {
+        self.observe_close_checks(rec).await.1
+    }
+
+    pub(super) async fn observe_close_checks(
+        &self,
+        rec: &Record,
+    ) -> (Vec<super::checks::Outcome>, Result<Vec<String>, Option<Vec<String>>>) {
         let mut reasons = Vec::new();
         let dirs: Vec<PathBuf> = if rec.worktrees.is_empty() {
             vec![PathBuf::from(&rec.cwd)]
@@ -513,18 +527,18 @@ impl<R: Runtime> Lanes<R> {
                 .map(|o| format!("check failed: {} ({})", o.signal, o.detail)),
         );
         if !reasons.is_empty() {
-            return Err(Some(reasons));
+            return (results, Err(Some(reasons)));
         }
         if self.undelivered(&rec.key).await > 0 {
-            return Err(None);
+            return (results, Err(None));
         }
         if let Some(s) = self.session(&rec.key) {
             let snap = s.snapshot();
             if snap.status == Status::Working || !snap.dialogs.is_empty() {
-                return Err(None);
+                return (results, Err(None));
             }
         }
-        Ok(lines)
+        (results, Ok(lines))
     }
 
     /// A claim whose window passed (LANE req. 56); postponed ones are tried again by oversight.
@@ -536,6 +550,7 @@ impl<R: Runtime> Lanes<R> {
             return;
         };
         if rec.state != State::Claimed
+            || super::web_actions::owner_review(&rec)
             || rec.claim.as_ref().is_none_or(|c| c.close_at_ms > now_ms())
         {
             return;
@@ -613,7 +628,7 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Records the close intent; from here no claim, objection or message changes it (LANE req. 58).
-    async fn commit_close(
+    pub(super) async fn commit_close(
         &self,
         mut rec: Record,
         rev: Revision,
@@ -657,6 +672,9 @@ impl<R: Runtime> Lanes<R> {
             return Err("no recorded intent".into());
         };
         if intent.step == "intent" {
+            if rec.room().is_some() && let Some(snap) = self.bound_snapshot(&rec) {
+                rec.web_output = super::web_view::assistant_output(&snap);
+            }
             let live = self.session(&rec.key);
             intent.quiescence = rec.startup_cleanup.unwrap_or_default();
             if let Some(s) = &live {

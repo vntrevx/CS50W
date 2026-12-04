@@ -65,6 +65,8 @@ pub struct VoiceStatus {
     pub state: String,
     /// Why voice is held, if it is.
     pub held: Option<String>,
+    /// The reached cap, including after the session closes.
+    pub capped: Option<&'static str>,
     /// The configured transport.
     pub transport: String,
     /// Whether a browser call is attached.
@@ -89,7 +91,7 @@ struct Core<H: VoiceHost> {
     held: Option<String>,
     today: Option<Day>,
     total: f64,
-    capped: bool,
+    capped: Option<&'static str>,
     failed: Option<String>,
     finishing: Option<JoinHandle<()>>,
     tools_tx: mpsc::Sender<ToolDone>,
@@ -132,7 +134,7 @@ pub async fn run<H: VoiceHost>(
         held,
         today: None,
         total: 0.0,
-        capped: false,
+        capped: None,
         failed: None,
         finishing: None,
         tools_tx,
@@ -147,14 +149,25 @@ pub async fn run<H: VoiceHost>(
                 if changed.is_err() {
                     break Err("the voice connection ended".into());
                 }
-                let now_present = *presence.borrow_and_update();
-                core.presence(now_present).await;
+                {
+                    let signal = presence.borrow_and_update();
+                    core.present = *signal;
+                    if core.present {
+                        // Publish before a racing hangup can change presence. A later browser
+                        // waits until this loop observes that hangup.
+                        core.publish(&audio.status);
+                    }
+                }
+                if !core.present {
+                    while audio.owner.try_recv().is_ok() {}
+                }
+                core.presence(&presence).await;
             }
             frame = audio.owner.recv() => {
                 let Some(frame) = frame else {
                     break Err("the voice connection ended".into());
                 };
-                core.owner(&frame).await;
+                core.owner(&frame, &presence).await;
             }
             event = recv(&mut core.session) => {
                 let now = Instant::now();
@@ -190,7 +203,7 @@ pub async fn run<H: VoiceHost>(
                     core.held = None;
                     core.failed = None;
                     if core.present && core.session.is_none() {
-                        core.start(true).await;
+                        core.start(true, &presence).await;
                     }
                 }
                 Some(Control::Replies) => {
@@ -227,6 +240,7 @@ impl<H: VoiceHost> Core<H> {
                 })
                 .to_string(),
             held: self.held.clone(),
+            capped: self.capped,
             transport: self.settings.transport.name().to_string(),
             present: self.present,
             today: self.today.clone(),
@@ -245,6 +259,7 @@ impl<H: VoiceHost> Core<H> {
         tx.send_if_modified(|s| {
             let same = s.state == state
                 && s.held == self.held
+                && s.capped == self.capped
                 && s.present == self.present
                 && s.today == self.today
                 && s.cleared == self.playback.generation();
@@ -255,11 +270,10 @@ impl<H: VoiceHost> Core<H> {
         });
     }
 
-    async fn presence(&mut self, present: bool) {
-        self.present = present;
-        if present {
+    async fn presence(&mut self, presence: &Presence) {
+        if self.present {
             if self.session.is_none() {
-                self.start(true).await;
+                self.start(true, presence).await;
             }
         } else {
             self.lead_in.clear();
@@ -272,8 +286,8 @@ impl<H: VoiceHost> Core<H> {
         }
     }
 
-    async fn owner(&mut self, frame: &[i16]) {
-        if !self.present {
+    async fn owner(&mut self, frame: &[i16], presence: &Presence) {
+        if !self.present || !*presence.borrow() {
             return;
         }
         let now = Instant::now();
@@ -300,7 +314,7 @@ impl<H: VoiceHost> Core<H> {
         self.loud_heard += heard;
         if self.loud_heard >= WAKE {
             self.loud_heard = Duration::ZERO;
-            self.start(false).await;
+            self.start(false, presence).await;
         }
     }
 
@@ -309,12 +323,24 @@ impl<H: VoiceHost> Core<H> {
         if self.held.is_some() || self.finishing.is_some() || self.session.is_some() {
             return false;
         }
+        // A finishing summary can persist a hold independently of this loop.
+        match self.host.held().await {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                self.held = Some(reason);
+                return false;
+            }
+            Err(e) => {
+                self.fail(&format!("voice hold unreadable: {}", e.0)).await;
+                return false;
+            }
+        }
         match self.host.ledger(&self.settings.zone).await {
             Err(e) => {
                 self.fail(&format!("ledger unreadable: {}", e.0)).await;
                 false
             }
-            Ok((day, _)) if !day.sound() => {
+            Ok((day, total)) if !day.sound() || !total.is_finite() || total < 0.0 => {
                 self.fail("ledger corrupt").await;
                 false
             }
@@ -323,6 +349,7 @@ impl<H: VoiceHost> Core<H> {
                 self.today = Some(day);
                 self.total = total;
                 if let Some(cap) = reached {
+                    self.capped = Some(cap);
                     if self.host.cap_notice_due(&self.settings.zone).await {
                         let _ = self
                             .host
@@ -336,7 +363,7 @@ impl<H: VoiceHost> Core<H> {
         }
     }
 
-    async fn start(&mut self, greet: bool) {
+    async fn start(&mut self, greet: bool, presence: &Presence) {
         if !self.may_start().await {
             return;
         }
@@ -348,21 +375,25 @@ impl<H: VoiceHost> Core<H> {
             self.lead_in.take()
         };
         self.lead_in.clear();
-        self.capped = false;
+        self.capped = None;
         self.failed = None;
-        let opened = timeout(
-            OPEN,
-            Session::open(
-                &self.host,
-                &self.settings,
-                &self.key,
-                greeting,
-                &lead_in,
-                replies,
-                self.tools_tx.clone(),
-            ),
-        )
-        .await;
+        let mut attached = presence.clone();
+        let opened = tokio::select! {
+            biased;
+            _ = attached.wait_for(|present| !*present) => return,
+            result = timeout(
+                OPEN,
+                Session::open(
+                    &self.host,
+                    &self.settings,
+                    &self.key,
+                    greeting,
+                    &lead_in,
+                    replies,
+                    self.tools_tx.clone(),
+                ),
+            ) => result,
+        };
         match opened {
             Ok(Ok(s)) => {
                 self.session = Some(s);
@@ -380,15 +411,16 @@ impl<H: VoiceHost> Core<H> {
 
     /// Holds voice: no session until the owner restarts it (VOICE req. 83).
     async fn fail(&mut self, reason: &str) {
+        let reason = reason.replace(&self.key, "[masked]");
         if let Some(s) = self.session.as_mut() {
-            s.fail(reason.to_string());
+            s.fail(reason.clone());
         }
-        self.failed = Some(reason.to_string());
+        self.failed = Some(reason.clone());
         if self.held.is_some() {
             return;
         }
-        self.held = Some(reason.to_string());
-        let _ = self.host.hold(reason).await;
+        self.held = Some(reason.clone());
+        let _ = self.host.hold(&reason).await;
         let _ = self
             .host
             .post(&format!(
@@ -435,8 +467,10 @@ impl<H: VoiceHost> Core<H> {
         day.speech_seconds += seconds;
         day.spend_usd += spend;
         self.total += seconds;
-        if !self.capped && ledger::reached(day, self.total, &self.caps).is_some() {
-            self.capped = true;
+        if self.capped.is_none()
+            && let Some(cap) = ledger::reached(day, self.total, &self.caps)
+        {
+            self.capped = Some(cap);
             if let Some(s) = self.session.as_mut() {
                 s.wind_down();
             }
@@ -454,7 +488,7 @@ impl<H: VoiceHost> Core<H> {
         }
         let blocked = if let Some(f) = &self.failed {
             Some(format!("the session failed ({f})"))
-        } else if self.capped {
+        } else if self.capped.is_some() {
             Some("a voice cap was reached".to_string())
         } else {
             None
@@ -535,6 +569,7 @@ async fn summarize<H: VoiceHost>(
         let estimate = day.speech_seconds / 60.0 * rate + day.spend_usd;
         let _ = write!(post, "\nEstimated cost today: {estimate:.2} USD");
     }
+    let post = post.replace(key, "[masked]");
     for piece in pieces(&post, POST_MAX) {
         let _ = host.post(&piece).await;
     }

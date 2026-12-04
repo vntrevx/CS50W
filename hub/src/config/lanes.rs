@@ -2,6 +2,7 @@
 //! for opening lanes, the start deadline and objection window, ceilings, the oversight timings,
 //! thread posting policy. Retired per-lane shell settings remain accepted and ignored.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -54,6 +55,8 @@ pub(crate) struct Ceilings {
 pub(crate) struct LaneSettings {
     pub(crate) model: Option<String>,
     pub(crate) cwd: Option<PathBuf>,
+    /// Named local checkout roots for owner web lane opens.
+    pub(crate) repos: BTreeMap<String, PathBuf>,
     /// Live lanes at most; 0 disables the check (LANE req. 18).
     pub(crate) max: u32,
     pub(crate) start_budget: Duration,
@@ -82,6 +85,7 @@ impl Default for LaneSettings {
         Self {
             model: None,
             cwd: None,
+            repos: BTreeMap::new(),
             max: 20,
             start_budget: Duration::from_secs(180),
             objection: Duration::from_mins(5),
@@ -131,6 +135,17 @@ pub(super) fn parse(
         } else {
             errors.push(s.error("cwd", "must be an absolute path"));
         }
+    }
+    if let Some(mut repos) = s.table(errors, "repos") {
+        for (name, value) in repos.entries() {
+            match value.as_str().map(std::path::Path::new) {
+                Some(path) if super::valid_name(name) && path.is_absolute() => {
+                    lanes.repos.insert(name.clone(), path.to_path_buf());
+                }
+                _ => errors.push(repos.error(name, "expected a named repository's absolute checkout path")),
+            }
+        }
+        repos.finish(errors);
     }
     if let Some(max) = s.integer(errors, "max", 0, 1000) {
         lanes.max = u32::try_from(max).unwrap_or(20);

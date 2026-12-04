@@ -5,6 +5,12 @@
 //!
 //! The state mutex is only ever held for synchronous updates, never across an await.
 
+mod approvals;
+mod forms;
+
+pub(crate) use approvals::{Approval, Decision, Refusal as ApprovalRefusal};
+pub(crate) use forms::{FormAnswer, FormCard, FormRefusal, FormReply, FormTimers, ScheduledForm};
+
 #[path = "lead/local_cleanup.rs"]
 mod local_cleanup;
 
@@ -82,6 +88,7 @@ pub(crate) struct Headless {
     pub(crate) agent_start: Latency,
     /// Launch tokens for the bridge hello (EXT req. 5).
     pub(crate) links: Arc<super::bridge::Links>,
+    pub(crate) form_timers: Option<FormTimers>,
 }
 
 impl Runtime for Headless {
@@ -129,6 +136,7 @@ impl Headless {
             spend_phrases: self.spend_phrases.clone(),
             agent_start: self.agent_start.clone(),
             links: Arc::clone(&self.links),
+            form_timers: self.form_timers.clone(),
             deadline: Some(deadline),
             cancel: Some(cancel),
             ownership,
@@ -460,6 +468,7 @@ pub(crate) struct Settings {
     pub(crate) agent_start: Latency,
     /// The bridge registry, which carries the session's model query (HOST req. 27).
     pub(crate) links: Arc<Links>,
+    form_timers: Option<FormTimers>,
     deadline: Option<tokio::time::Instant>,
     cancel: Option<watch::Receiver<bool>>,
     ownership: Option<super::lead::ownership::Ownership>,
@@ -474,7 +483,7 @@ struct State {
     held: Option<String>,
     stopping: bool,
     stop: Option<StopRecord>,
-    dialogs: Vec<Dialog>,
+    dialogs: Vec<PendingDialog>,
     ring: Ring,
     turn_started_ms: Option<i64>,
     /// When a readback last showed a turn over.
@@ -504,6 +513,12 @@ struct State {
     building: draft::Building,
     drafts: draft::Drafts,
     updated_ms: i64,
+}
+
+struct PendingDialog {
+    dialog: Dialog,
+    approval: Option<approvals::Opening>,
+    form: Option<forms::Opening>,
 }
 
 impl State {
@@ -1218,7 +1233,7 @@ impl Inner {
             reason: st.fault.clone().or_else(|| st.held.clone()),
             quota_blocked: st.quota_blocked.clone(),
             fallback: st.fallback.as_ref().map(|f| f.notice.clone()),
-            dialogs: st.dialogs.clone(),
+            dialogs: st.dialogs.iter().map(|p| p.dialog.clone()).collect(),
             recent: st.ring.recent(),
             view: self.view,
             stop: st.stop.clone(),
@@ -1755,22 +1770,30 @@ impl Inner {
                 self.cancel_offer(dialog).await;
             }
             UiFrame::Open(dialog) => {
+                let (approval, form) = if self.worker.is_none() {
+                    (approvals::Opening::new(frame, &dialog), forms::Opening::new(frame, &dialog))
+                } else {
+                    (None, None)
+                };
                 let mut st = self.lock();
-                match st.dialogs.iter_mut().find(|d| d.id == dialog.id) {
-                    Some(same) => *same = dialog.clone(),
-                    None => st.dialogs.push(dialog.clone()),
+                if let (Some(opening), Some(timers)) = (&form, &self.settings.form_timers) {
+                    timers.schedule(opening);
+                }
+                let pending = PendingDialog {
+                    approval,
+                    form,
+                    dialog: dialog.clone(),
+                };
+                match st.dialogs.iter_mut().find(|p| p.dialog.id == dialog.id) {
+                    Some(same) => *same = pending,
+                    None => st.dialogs.push(pending),
                 }
                 self.emit(&mut st, SessionEvent::DialogOpened { dialog });
                 self.publish(&mut st);
             }
             UiFrame::Cancel(id) => {
                 let mut st = self.lock();
-                let before = st.dialogs.len();
-                st.dialogs.retain(|d| d.id != id);
-                if st.dialogs.len() != before {
-                    self.emit(&mut st, SessionEvent::DialogClosed { id });
-                    self.publish(&mut st);
-                }
+                self.remove_dialog(&mut st, &id);
             }
             UiFrame::Notice(_) => {
                 if let Some(entry) = dialogs::entry_of(frame) {
@@ -1783,9 +1806,20 @@ impl Inner {
         }
     }
 
+    fn remove_dialog(&self, st: &mut State, id: &str) {
+        let before = st.dialogs.len();
+        st.dialogs.retain(|p| p.dialog.id != id);
+        if st.dialogs.len() != before {
+            self.emit(st, SessionEvent::DialogClosed { id: id.to_owned() });
+            self.publish(st);
+        }
+    }
+
     /// Cancels a spend offer at once (DESIGN 9.2): never "no", never a remembered choice. A repeat of a
     /// cancelled dialog, or the third offer in 10 minutes, fences the session.
     async fn cancel_offer(&self, dialog: Dialog) {
+        // A spend offer can replace an otherwise eligible opening with the same OMP ID.
+        self.remove_dialog(&mut self.lock(), &dialog.id);
         let sent = self
             .rpc
             .send(&AnswerFrame::cancel(&dialog.id).to_map())
@@ -2080,21 +2114,14 @@ impl Control for Session {
             if st.fault.is_some() {
                 return Err("the session is faulted".into());
             }
-            let Some(dialog) = st.dialogs.iter().find(|d| d.id == dialog_id).cloned() else {
+            let Some(pending) = st.dialogs.iter().find(|p| p.dialog.id == dialog_id) else {
                 return Err("no such pending dialog".into());
             };
-            let Some(frame) = dialogs::answer_frame(&dialog, answer) else {
+            let Some(frame) = dialogs::answer_frame(&pending.dialog, answer) else {
                 return Err("this answer is not allowed for the dialog".into());
             };
             // Removed before the write (HOST req. 48).
-            st.dialogs.retain(|d| d.id != dialog_id);
-            inner.emit(
-                &mut st,
-                SessionEvent::DialogClosed {
-                    id: dialog_id.to_string(),
-                },
-            );
-            inner.publish(&mut st);
+            inner.remove_dialog(&mut st, dialog_id);
             frame
         };
         if let Err(e) = inner.rpc.send(&frame.to_map()).await {

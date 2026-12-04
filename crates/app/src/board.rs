@@ -1,10 +1,10 @@
-//! What the workspace shows besides the Lead stream: rooms, notifications, approvals, lanes and
+//! What the workspace shows besides the Lead stream: rooms, notifications, lanes and
 //! the operations views. Replies of [`Call`]s are applied here; the DOM reads the result.
 
+use crate::alerts_page::AlertFeed;
 use crate::ops::{
-    self, Call, DialogEntry, Dialogs, Doctor, FileChunk, Health, InboxEntry, InboxHealth, Job,
-    JobList, Lane, LaneOutput, Limits, Models, Muted, Page, Panel, Post, PostKind, PostsPage,
-    Room, Rooms, WorkerCheck,
+    self, Call, Doctor, FileChunk, Health, InboxEntry, InboxHealth, Job, JobList, Lane, LaneOutput,
+    Limits, Models, Muted, Page, Panel, PostRef, PostsPage, Room, Rooms, WorkerCheck,
 };
 use crate::transcript::Transcript;
 use proto::ErrorBody;
@@ -17,25 +17,17 @@ use std::collections::BTreeMap;
 pub(crate) enum Tab {
     Chat,
     Alerts,
-    Approvals,
     Lanes,
     Ops,
 }
 
 impl Tab {
-    pub(crate) const ALL: [Self; 5] = [
-        Self::Chat,
-        Self::Alerts,
-        Self::Approvals,
-        Self::Lanes,
-        Self::Ops,
-    ];
+    pub(crate) const ALL: [Self; 4] = [Self::Chat, Self::Alerts, Self::Lanes, Self::Ops];
 
     pub(crate) const fn id(self) -> &'static str {
         match self {
             Self::Chat => "chat",
             Self::Alerts => "alerts",
-            Self::Approvals => "approvals",
             Self::Lanes => "lanes",
             Self::Ops => "ops",
         }
@@ -52,7 +44,6 @@ pub(crate) enum Poll {
     Posts,
     Rooms,
     Alerts,
-    Dialogs,
     Panel,
     Jobs,
     Limits,
@@ -64,11 +55,10 @@ pub(crate) enum Poll {
 }
 
 impl Poll {
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Posts,
         Self::Rooms,
         Self::Alerts,
-        Self::Dialogs,
         Self::Panel,
         Self::Jobs,
         Self::Limits,
@@ -88,13 +78,13 @@ impl Poll {
     pub(crate) const fn every_ms(self, tab: Tab, hidden: bool) -> Option<f64> {
         if hidden {
             return match self {
-                Self::Rooms | Self::Dialogs => Some(30_000.0),
+                Self::Rooms => Some(30_000.0),
                 _ => None,
             };
         }
         match (self, tab) {
             (Self::Posts, Tab::Chat) => Some(3_000.0),
-            (Self::Dialogs, _) | (Self::LaneOutput, Tab::Lanes) => Some(5_000.0),
+            (Self::LaneOutput, Tab::Lanes) => Some(5_000.0),
             (Self::Rooms, _) | (Self::Alerts, Tab::Alerts) | (Self::Lanes, Tab::Lanes) => {
                 Some(10_000.0)
             }
@@ -109,18 +99,14 @@ impl Poll {
     pub(crate) fn call(self, board: &Board) -> Option<Call> {
         Some(match self {
             Self::Posts => Call::Posts {
-                room: Some(board.room.clone()),
+                room: board.room.clone(),
                 page: board.next.map_or(Page::Newest, Page::After),
             },
             Self::Rooms => Call::Rooms,
-            Self::Alerts => Call::Posts {
-                room: None,
-                page: Page::Newest,
-            },
-            Self::Dialogs => Call::Dialogs,
+            Self::Alerts => Call::Alerts { before: board.feed.before },
             Self::Panel => Call::Panel,
             Self::Jobs => Call::Jobs,
-            Self::Limits => Call::Limits { refresh: false },
+            Self::Limits => Call::Limits,
             Self::Health => Call::Health,
             Self::Inbox => Call::LeadInbox,
             Self::InboxStatus => Call::InboxStatus,
@@ -134,13 +120,12 @@ impl Poll {
     /// The read `call` is, if it is one of these.
     fn of(call: &Call) -> Option<Self> {
         Some(match call {
-            Call::Posts { room: Some(_), .. } => Self::Posts,
-            Call::Posts { room: None, .. } => Self::Alerts,
+            Call::Posts { .. } => Self::Posts,
+            Call::Alerts { .. } => Self::Alerts,
             Call::Rooms => Self::Rooms,
-            Call::Dialogs => Self::Dialogs,
             Call::Panel => Self::Panel,
             Call::Jobs => Self::Jobs,
-            Call::Limits { .. } => Self::Limits,
+            Call::Limits => Self::Limits,
             Call::Health => Self::Health,
             Call::LeadInbox => Self::Inbox,
             Call::InboxStatus => Self::InboxStatus,
@@ -156,9 +141,9 @@ impl Poll {
 pub(crate) struct Changed {
     pub(crate) rooms: u64,
     pub(crate) alerts: u64,
-    pub(crate) dialogs: u64,
     pub(crate) lanes: u64,
     pub(crate) ops: u64,
+    pub(crate) models: u64,
     pub(crate) notice: u64,
     pub(crate) view: u64,
 }
@@ -171,8 +156,6 @@ struct Download {
 }
 
 const DOWNLOAD_MAX: u64 = 24 * 1024 * 1024;
-/// Newest notifications kept for the notification view.
-const ALERTS_MAX: usize = 100;
 
 /// A finished download for the page to save.
 #[derive(Debug, PartialEq, Eq)]
@@ -198,8 +181,7 @@ pub(crate) struct Board {
     /// The cursor for older posts of `room`, while the hub has older ones.
     pub(crate) older: Option<i64>,
     pub(crate) rooms: Vec<Room>,
-    pub(crate) alerts: Vec<Post>,
-    pub(crate) dialogs: Vec<DialogEntry>,
+    pub(crate) feed: AlertFeed,
     pub(crate) panel: Option<Panel>,
     pub(crate) jobs: Option<Vec<Job>>,
     pub(crate) limits: Option<Limits>,
@@ -211,6 +193,7 @@ pub(crate) struct Board {
     pub(crate) doctor: Option<(String, Vec<WorkerCheck>)>,
     /// The model choice of the Lead (`None`) or one lane.
     pub(crate) models: Option<(Option<String>, Models)>,
+    pub(crate) model_reply: Option<(Call, Result<Option<String>, String>)>,
     /// Targets of changes in flight, so their buttons stay disabled until the hub answers.
     working: Vec<String>,
     /// The latest outcome or failure, with whether it is a failure.
@@ -220,6 +203,8 @@ pub(crate) struct Board {
     /// The highest post marked read per room by this page.
     marked: BTreeMap<String, i64>,
     download: Option<Download>,
+    locating: Option<i64>,
+    checked_question: i64,
     pub(crate) changed: Changed,
 }
 
@@ -237,8 +222,7 @@ impl Board {
             next: None,
             older: None,
             rooms: Vec::new(),
-            alerts: Vec::new(),
-            dialogs: Vec::new(),
+            feed: AlertFeed::default(),
             panel: None,
             jobs: None,
             limits: None,
@@ -249,11 +233,14 @@ impl Board {
             lane_output: None,
             doctor: None,
             models: None,
+            model_reply: None,
             working: Vec::new(),
             notice: None,
             unsupported: Vec::new(),
             marked: BTreeMap::new(),
             download: None,
+            locating: None,
+            checked_question: 0,
             changed: Changed::default(),
         }
     }
@@ -284,17 +271,6 @@ impl Board {
             .fold(0, u32::saturating_add)
     }
 
-    /// Open questions among the notifications.
-    pub(crate) fn open_questions(&self) -> usize {
-        self.alerts
-            .iter()
-            .filter(|post| {
-                post.question
-                    .as_ref()
-                    .is_some_and(|q| q.state == ops::QuestionState::Open)
-            })
-            .count()
-    }
 
     /// Whether a change of `call`'s target is in flight.
     pub(crate) fn is_working(&self, call: &Call) -> bool {
@@ -319,11 +295,42 @@ impl Board {
         room.clone_into(&mut self.room);
         self.next = None;
         self.older = None;
+        self.locating = None;
+        self.checked_question = 0;
         transcript.reset();
         transcript.set_live(!self.in_thread());
         self.changed.view += 1;
         self.changed.rooms += 1;
         true
+    }
+
+    pub(crate) fn locate(&mut self, transcript: &Transcript, target: PostRef) -> Option<Call> {
+        if target.room != self.room {
+            return None;
+        }
+        self.locating = None;
+        self.clear_notice();
+        if transcript.focus_post(&target) {
+            return None;
+        }
+        self.locating = Some(target.id);
+        self.set_notice(false, "원본 메시지를 찾고 있어요.".into());
+        Some(Call::Posts { room: target.room, page: Page::Locate(target.id) })
+    }
+
+    pub(crate) fn refresh_question(&mut self, transcript: &Transcript) -> Option<Call> {
+        let id = transcript.open_question_after(self.checked_question)?;
+        self.checked_question = id;
+        Some(refresh_post(&PostRef { room: self.room.clone(), id }))
+    }
+
+    pub(crate) fn current_post_call(&self, call: &Call) -> bool {
+        match call {
+            Call::Posts { room, page } => room == &self.room
+                && !matches!(page, Page::Locate(id) if Some(*id) != self.locating),
+            Call::Answer { post, .. } => post.room == self.room,
+            _ => true,
+        }
     }
 
     /// Shows the output of lane `key` and reads it.
@@ -362,9 +369,9 @@ impl Board {
         self.changed = Changed {
             rooms: changed.rooms + 1,
             alerts: changed.alerts + 1,
-            dialogs: changed.dialogs + 1,
             lanes: changed.lanes + 1,
             ops: changed.ops + 1,
+            models: changed.models + 1,
             notice: changed.notice + 1,
             view: changed.view + 1,
         };
@@ -379,8 +386,14 @@ impl Board {
     }
 
     /// The call ended without an answer: the hub may or may not have done it.
-    pub(crate) fn expire(&mut self, call: &Call) {
+    pub(crate) fn expire(&mut self, call: &Call) -> Option<Call> {
         self.finish(call);
+        if !self.current_post_call(call) {
+            return None;
+        }
+        if let Call::Posts { page: Page::Locate(_), .. } = call {
+            self.locating = None;
+        }
         if let Call::File { .. } = call {
             self.download = None;
         }
@@ -392,7 +405,9 @@ impl Board {
         } else {
             format!("{}: 응답 시간이 초과됐어요.", call.label())
         };
+        self.model_result(call, Err(text.clone()));
         self.set_notice(true, text);
+        answer_refresh(call)
     }
 
     fn finish(&mut self, call: &Call) {
@@ -412,14 +427,18 @@ impl Board {
                 self.changed.view += 1;
             }
             Call::MarkRead { .. } | Call::Release { .. } => self.changed.rooms += 1,
-            Call::DialogAnswer { .. } => self.changed.dialogs += 1,
-            Call::LanePause { .. }
-            | Call::LaneResume { .. }
-            | Call::LaneInterrupt { .. }
-            | Call::LaneClose { .. }
-            | Call::SetModel { lane: Some(_), .. } => self.changed.lanes += 1,
+            Call::SetModel { lane: Some(_), .. } => self.changed.lanes += 1,
             _ => self.changed.ops += 1,
         }
+    }
+
+    pub(crate) fn model_result(&mut self, call: &Call, result: Result<Option<String>, String>) {
+        let (Call::Models { lane } | Call::SetModel { lane, .. }) = call else { return };
+        if result.is_err() && self.models.as_ref().is_some_and(|(key, _)| key == lane) {
+            self.models = None;
+        }
+        self.model_reply = Some((call.clone(), result));
+        self.changed.models += 1;
     }
 
     /// Applies the hub's answer to `call`.
@@ -430,19 +449,21 @@ impl Board {
         reply: Result<Value, ErrorBody>,
     ) -> Effects {
         self.finish(call);
+        if !self.current_post_call(call) {
+            return Effects::default();
+        }
         let value = match reply {
             Ok(value) => value,
             Err(error) => return self.failed(call, &error),
         };
-        let mut effects = Effects::default();
+        let mut effects = Effects { calls: answer_refresh(call).into_iter().collect(), ..Effects::default() };
         if let Err(error) = self.read(transcript, call, value, &mut effects) {
             if let Call::File { .. } = call {
                 self.download = None;
             }
-            self.set_notice(
-                true,
-                format!("{}: 허브 응답을 읽을 수 없어요. ({error})", call.label()),
-            );
+            let message = format!("{}: 허브 응답을 읽을 수 없어요. ({error})", call.label());
+            self.model_result(call, Err(message.clone()));
+            self.set_notice(true, message);
         }
         effects
     }
@@ -451,6 +472,9 @@ impl Board {
         if let Call::File { .. } = call {
             self.download = None;
         }
+        if let Call::Posts { page: Page::Locate(_), .. } = call {
+            self.locating = None;
+        }
         if error.code == "unknown_method"
             && let Some(poll) = Poll::of(call)
             && !self.unsupported.contains(&poll)
@@ -458,9 +482,12 @@ impl Board {
             self.unsupported.push(poll);
             self.changed.ops += 1;
         }
-        self.set_notice(true, format!("{}: {}", call.label(), ops::error_text(error)));
+        let message = format!("{}: {}", call.label(), ops::error_text(error));
+        self.model_result(call, Err(message.clone()));
+        self.set_notice(true, message);
         // A refused change may be stale: show what is there now.
         Effects {
+            calls: answer_refresh(call).into_iter().collect(),
             polls: if call.mutates() {
                 refreshes(call)
             } else {
@@ -480,33 +507,28 @@ impl Board {
     ) -> Result<(), serde_json::Error> {
         match call {
             Call::Posts {
-                room: Some(room),
+                room,
                 page,
             } => {
                 // A page of a room no longer shown is dropped.
                 if *room == self.room {
                     let page_reply: PostsPage = parse(value)?;
-                    self.posts(transcript, *page, page_reply, effects);
+                    match page {
+                        Page::Locate(id) | Page::Refresh(id) => {
+                            self.targeted_posts(transcript, *page, *id, page_reply);
+                        }
+                        _ => self.posts(transcript, *page, page_reply, effects),
+                    }
                 }
             }
-            Call::Posts { room: None, .. } => {
-                let page: PostsPage = parse(value)?;
-                let mut alerts: Vec<Post> = page
-                    .posts
-                    .into_iter()
-                    .filter(|post| {
-                        matches!(
-                            post.kind,
-                            PostKind::Notice | PostKind::Question | PostKind::Lane
-                        )
-                    })
-                    .collect();
-                alerts.sort_by_key(|post| std::cmp::Reverse(post.id));
-                alerts.truncate(ALERTS_MAX);
-                if alerts != self.alerts {
-                    self.alerts = alerts;
-                    self.changed.alerts += 1;
-                }
+            Call::Alerts { before } => {
+                self.feed.apply(*before, parse(value)?);
+                self.changed.alerts += 1;
+            }
+            Call::AlertRead { post } => {
+                self.feed.marked(post);
+                self.changed.alerts += 1;
+                effects.polls.push(Poll::Alerts);
             }
             Call::Rooms => {
                 let rooms: Rooms = parse(value)?;
@@ -526,13 +548,6 @@ impl Board {
                 }
                 self.marked.insert(room.clone(), *upto);
             }
-            Call::Dialogs => {
-                let dialogs: Dialogs = parse(value)?;
-                if dialogs.dialogs != self.dialogs {
-                    self.dialogs = dialogs.dialogs;
-                    self.changed.dialogs += 1;
-                }
-            }
             Call::Panel => {
                 let panel: Panel = parse(value)?;
                 if self.panel.as_ref() != Some(&panel) {
@@ -542,6 +557,8 @@ impl Board {
             }
             Call::Mute { minutes } => {
                 let muted: Muted = parse(value)?;
+                self.feed.muted(muted.muted_until_ms);
+                effects.polls.push(Poll::Alerts);
                 if let Some(panel) = &mut self.panel {
                     panel.muted_until_ms = muted.muted_until_ms;
                 }
@@ -560,7 +577,7 @@ impl Board {
                     self.changed.ops += 1;
                 }
             }
-            Call::Limits { .. } => {
+            Call::Limits => {
                 let limits: Limits = parse(value)?;
                 if self.limits.as_ref() != Some(&limits) {
                     self.limits = Some(limits);
@@ -627,6 +644,7 @@ impl Board {
             Call::Models { lane } => {
                 let models: Models = parse(value)?;
                 self.models = Some((lane.clone(), models));
+                self.model_result(call, Ok(None));
                 if lane.is_some() {
                     self.changed.lanes += 1;
                 } else {
@@ -636,6 +654,7 @@ impl Board {
             Call::SetModel { lane, .. } => {
                 let set: ops::ModelSet = parse(value)?;
                 self.set_notice(false, format!("모델을 {}(으)로 바꿨어요.", set.model));
+                self.model_result(call, Ok(Some(set.model)));
                 if self.models.as_ref().is_some_and(|(l, _)| l == lane) {
                     self.models = None;
                 }
@@ -658,22 +677,25 @@ impl Board {
                 self.set_notice(false, text);
                 effects.polls.extend(refreshes(call));
             }
-            Call::JobRun { name, .. } => {
-                let count = value
-                    .get("events")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len);
-                self.set_notice(
-                    false,
-                    format!("{name} 작업을 시험 실행했어요. 이벤트 {count}개가 기록됐어요."),
-                );
+            Call::JobPreview { name } => {
+                #[derive(serde::Deserialize)]
+                struct Preview { mode: PreviewMode, kind: String, trigger: String, event_count: usize }
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "snake_case")]
+                enum PreviewMode { DryRun, Configuration }
+                let Preview { mode, kind, trigger, event_count } = parse(value)?;
+                let detail = match mode {
+                    PreviewMode::DryRun => format!("시험 실행에서 이벤트 {event_count}개를 기록했어요. 실제 알림은 보내지 않았어요."),
+                    PreviewMode::Configuration => "설정만 확인했어요. 작업은 실행하지 않았어요.".into(),
+                };
+                self.set_notice(false, format!("{name} ({kind} · {trigger}): {detail}"));
                 effects.polls.extend(refreshes(call));
             }
-            Call::LaneClose { key } => {
-                if self.lane_output.as_ref().is_some_and(|(k, _)| k == key) {
-                    self.lane_output = None;
-                }
-                self.set_notice(false, format!("{} 완료", call.label()));
+            Call::LeadStart => {
+                #[derive(serde::Deserialize)]
+                struct Started { phase: String }
+                let Started { phase } = parse(value)?;
+                self.set_notice(false, format!("Lead 시작 요청 후 상태: {phase}"));
                 effects.polls.extend(refreshes(call));
             }
             _ => {
@@ -689,6 +711,28 @@ impl Board {
         Ok(())
     }
 
+    fn targeted_posts(&mut self, transcript: &mut Transcript, page: Page, id: i64, reply: PostsPage) {
+        let present = reply.posts.first().is_some_and(|p| p.id == id && p.room == self.room);
+        if present {
+            let posts = reply.posts.into_iter().filter(|p| p.room == self.room).collect();
+            transcript.upsert(posts, false, false);
+        }
+        if matches!(page, Page::Locate(_)) {
+            self.locating = None;
+            if present {
+                self.clear_notice();
+                transcript.focus_post(&PostRef { room: self.room.clone(), id });
+            } else {
+                self.set_notice(true, "이 대화방에서 원본 메시지를 찾을 수 없어요.".into());
+            }
+        } else {
+            if !present {
+                transcript.remove_post(id);
+            }
+            transcript.question_working(id, false);
+        }
+    }
+
     fn posts(
         &mut self,
         transcript: &mut Transcript,
@@ -700,7 +744,8 @@ impl Board {
         let oldest = reply.posts.iter().map(|p| p.id).min();
         let next = reply.next.filter(|n| *n > 0).or(newest);
         let prev = reply.prev.filter(|p| *p > 0).or(oldest);
-        let trimmed = transcript.upsert(reply.posts, matches!(page, Page::After(_)));
+        let posts = reply.posts.into_iter().filter(|p| p.room == self.room).collect();
+        let trimmed = transcript.upsert(posts, matches!(page, Page::After(_)), !matches!(page, Page::Before(_)));
         match page {
             Page::Newest => {
                 self.next = next.max(self.next);
@@ -710,12 +755,13 @@ impl Board {
                 self.next = next.max(self.next);
                 if reply.more {
                     effects.calls.push(Call::Posts {
-                        room: Some(self.room.clone()),
+                        room: self.room.clone(),
                         page: Page::After(self.next.unwrap_or(0)),
                     });
                 }
             }
             Page::Before(_) => self.older = reply.more.then_some(prev).flatten(),
+            Page::Locate(_) | Page::Refresh(_) => return,
         }
         if let Some(first) = trimmed {
             self.older = Some(first);
@@ -740,7 +786,7 @@ impl Board {
     /// The call reading older posts of the shown room, while there are some.
     pub(crate) fn older_call(&self) -> Option<Call> {
         Some(Call::Posts {
-            room: Some(self.room.clone()),
+            room: self.room.clone(),
             page: Page::Before(self.older?),
         })
     }
@@ -808,23 +854,30 @@ impl Board {
     }
 }
 
+fn answer_refresh(call: &Call) -> Option<Call> {
+    if let Call::Answer { post, .. } = call {
+        Some(refresh_post(post))
+    } else {
+        None
+    }
+}
+
+fn refresh_post(post: &PostRef) -> Call {
+    Call::Posts { room: post.room.clone(), page: Page::Refresh(post.id) }
+}
+
 /// The reads whose result a change alters.
 fn refreshes(call: &Call) -> Vec<Poll> {
     match call {
-        Call::Answer { .. } => vec![Poll::Alerts, Poll::Posts, Poll::Dialogs],
-        Call::DialogAnswer { .. } => vec![Poll::Dialogs, Poll::Posts],
+        Call::Answer { .. } => vec![Poll::Alerts, Poll::Posts],
         Call::Release { .. } | Call::MarkRead { .. } => vec![Poll::Rooms],
-        Call::JobRun { .. } | Call::JobEnable { .. } | Call::JobDisable { .. } => {
+        Call::JobPreview { .. } | Call::JobEnable { .. } | Call::JobDisable { .. } => {
             vec![Poll::Jobs, Poll::Panel]
         }
-        Call::LeadStart | Call::LeadInterrupt => vec![Poll::Panel, Poll::Dialogs],
+        Call::LeadStart => vec![Poll::Panel],
         Call::LeadSettle { .. } => vec![Poll::Inbox],
         Call::Mute { .. } | Call::SetModel { lane: None, .. } => vec![Poll::Panel],
-        Call::LanePause { .. }
-        | Call::LaneResume { .. }
-        | Call::LaneInterrupt { .. }
-        | Call::LaneClose { .. }
-        | Call::SetModel { lane: Some(_), .. } => vec![Poll::Lanes, Poll::Rooms, Poll::LaneOutput],
+        Call::SetModel { lane: Some(_), .. } => vec![Poll::Lanes, Poll::Rooms, Poll::LaneOutput],
         _ => Vec::new(),
     }
 }

@@ -1,6 +1,6 @@
 //! The supervised voice task (`DESIGN.md` 5.2): it runs a call while the config holds valid voice
 //! settings and the provider key reads, and stays off naming the field otherwise. The owner's
-//! browser is the call's microphone and speaker: `voice.join` attaches it, `voice.audio` carries
+//! browser is the call's microphone and speaker: `web.voice.join` attaches it, `voice.audio` carries
 //! its microphone in and the call's playback out, and `voice.leave` or silence detaches it. A paid
 //! session opens only while a browser is attached, so nothing starts without the owner's join.
 //! It also answers `cataly voice status`, `restart`, `reply` and the browser's `voice.notes`.
@@ -20,6 +20,8 @@ use crate::host::Runtime;
 use crate::host::voice::HubVoice;
 use crate::log;
 use crate::sys::base64;
+
+mod offer;
 
 /// A call winds down (accounting and summary) within this long after it is told to stop.
 const WIND_DOWN: Duration = Duration::from_secs(90);
@@ -49,6 +51,8 @@ struct State {
 /// The owner's attached browser.
 struct Browser {
     id: String,
+    /// Replacement consent is not a credential for audio or hangup.
+    replacement: String,
     /// When its last audio arrived.
     last: Instant,
     /// The newest sequence number taken; an older or repeated one is not fed again.
@@ -59,6 +63,9 @@ struct Browser {
 
 /// The running call's audio side as the browser methods reach it.
 struct Line {
+    on: VoiceOn,
+    /// Changes on every attach/detach, so an old offer cannot be used after either transition.
+    offer_id: Option<String>,
     owner: mpsc::Sender<Vec<i16>>,
     play: mpsc::Receiver<Vec<i16>>,
     presence: watch::Sender<bool>,
@@ -67,9 +74,18 @@ struct Line {
 }
 
 impl Line {
+    fn replacement(&self) -> Option<&str> {
+        self.browser.as_ref().map(|b| b.replacement.as_str())
+    }
+
+    fn matches(&self, config: &VoiceConfig) -> bool {
+        matches!(config, VoiceConfig::On(on) if **on == self.on)
+    }
+
     /// Detaches the browser; the call closes its session.
     fn detach(&mut self) {
         self.browser = None;
+        self.offer_id = offer::token();
         self.presence.send_replace(false);
         while self.play.try_recv().is_ok() {}
     }
@@ -129,6 +145,18 @@ struct Empty {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct JoinParams {
+    offer_id: String,
+    #[serde(default, deserialize_with = "replace_token")]
+    replace: Option<String>,
+}
+
+fn replace_token<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AudioParams {
     call: String,
     seq: u64,
@@ -160,21 +188,6 @@ fn frames(pcm: &[u8]) -> Vec<Vec<i16>> {
     samples.chunks(FRAME_SAMPLES).map(<[i16]>::to_vec).collect()
 }
 
-/// The configured provider, model and caps: what the owner sees before a paid call starts.
-fn offer(on: &VoiceOn) -> Value {
-    let s = &on.settings;
-    json!({
-        "provider": s.api_base,
-        "transport": s.transport.name(),
-        "speech_model": s.speech_model,
-        "caps": {
-            "daily_minutes": s.daily_cap.as_secs() / 60,
-            "total_minutes": s.total_cap.as_secs() / 60,
-            "spending_cap_usd": s.spending_cap_usd,
-        },
-    })
-}
-
 impl<R: Runtime> Voice<R> {
     pub(crate) fn new(
         config: watch::Receiver<Arc<Config>>,
@@ -188,7 +201,7 @@ impl<R: Runtime> Voice<R> {
             line: Mutex::default(),
             control: Mutex::default(),
             state: Mutex::new(State {
-                state: "off",
+                state: "checking",
                 reason: None,
             }),
             wake: Notify::new(),
@@ -197,7 +210,10 @@ impl<R: Runtime> Voice<R> {
     }
 
     fn set(&self, state: &'static str, reason: Option<String>) {
-        *lock(&self.state) = State { state, reason };
+        *lock(&self.state) = State {
+            state,
+            reason: reason.as_deref().map(crate::host::voice::display),
+        };
     }
 
     /// The valid settings and the provider key, or why voice stays off, naming the field.
@@ -211,6 +227,9 @@ impl<R: Runtime> Voice<R> {
             crate::relay::intake::secret_path(on.key_file.as_ref(), &self.config_file, "voice-key");
         let key =
             crate::relay::intake::read_secret(&path).map_err(|e| format!("voice.key_file: {e}"))?;
+        if hyper::header::HeaderValue::from_str(&format!("Bearer {key}")).is_err() {
+            return Err("voice.key_file: credentials cannot be carried in a provider header".into());
+        }
         Ok((on, key))
     }
 
@@ -278,6 +297,8 @@ impl<R: Runtime> Voice<R> {
         let mut attached = presence_tx.subscribe();
         let (status_tx, status) = watch::channel(VoiceStatus::default());
         *lock(&self.line) = Some(Line {
+            on: on.clone(),
+            offer_id: offer::token(),
             owner: owner_tx,
             play: play_rx,
             presence: presence_tx,
@@ -310,6 +331,23 @@ impl<R: Runtime> Voice<R> {
         idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let ended = loop {
             tokio::select! {
+                biased;
+                _ = config.changed() => {
+                    let now = Arc::clone(&config.borrow_and_update());
+                    if !matches!(&now.voice, VoiceConfig::On(n) if **n == on) {
+                        // Refuse further browser requests while the previous settings wind down.
+                        let _ = stop_tx.send(true);
+                        *lock(&self.line) = None;
+                        let _ = tokio::time::timeout(WIND_DOWN, &mut run).await;
+                        break Ended::Changed;
+                    }
+                }
+                _ = shutdown.changed() => {
+                    let _ = stop_tx.send(true);
+                    *lock(&self.line) = None;
+                    let _ = tokio::time::timeout(WIND_DOWN, &mut run).await;
+                    break Ended::Shutdown;
+                }
                 r = &mut run => break Ended::Failed(match r {
                     Ok(()) => "the call ended".into(),
                     Err(e) => e,
@@ -321,19 +359,6 @@ impl<R: Runtime> Voice<R> {
                     {
                         line.detach();
                     }
-                }
-                _ = config.changed() => {
-                    let now = Arc::clone(&config.borrow_and_update());
-                    if !matches!(&now.voice, VoiceConfig::On(n) if **n == on) {
-                        let _ = stop_tx.send(true);
-                        let _ = tokio::time::timeout(WIND_DOWN, &mut run).await;
-                        break Ended::Changed;
-                    }
-                }
-                _ = shutdown.changed() => {
-                    let _ = stop_tx.send(true);
-                    let _ = tokio::time::timeout(WIND_DOWN, &mut run).await;
-                    break Ended::Shutdown;
                 }
             }
         };
@@ -363,8 +388,7 @@ impl<R: Runtime> Voice<R> {
         }
     }
 
-    /// `voice.status`, `voice.join`, `voice.audio`, `voice.leave`, `voice.notes`,
-    /// `voice.restart` and `voice.reply`.
+    /// The guarded web join and the existing native voice methods.
     pub(crate) async fn call_method(&self, name: &str, raw: Value) -> Result<Value, String> {
         use crate::proto::method;
         match name {
@@ -374,7 +398,13 @@ impl<R: Runtime> Voice<R> {
             }
             method::VOICE_JOIN => {
                 params::<Empty>(raw)?;
-                self.join().await
+                self.join(None).await
+            }
+            method::WEB_VOICE_JOIN => {
+                if !raw.is_object() {
+                    return Err("voice join needs an offer object".into());
+                }
+                self.join(Some(params(raw)?)).await
             }
             method::VOICE_AUDIO => self.audio(params(raw)?),
             method::VOICE_LEAVE => {
@@ -391,12 +421,18 @@ impl<R: Runtime> Voice<R> {
             }
             method::VOICE_NOTES => {
                 let p: NotesParams = params(raw)?;
+                if p.after.is_some_and(|after| after < 0) {
+                    return Err("voice note cursor must not be negative".into());
+                }
                 let notes = self.host.notes(p.after.unwrap_or(0)).await?;
                 Ok(json!({ "notes": notes }))
             }
             method::VOICE_RESTART => {
                 params::<Empty>(raw)?;
                 let lifted = self.host.lift().await?;
+                if let Some(line) = lock(&self.line).as_mut() {
+                    line.offer_id = offer::token();
+                }
                 match self.control() {
                     Some(c) => {
                         c.send(Control::Restart)
@@ -423,30 +459,62 @@ impl<R: Runtime> Voice<R> {
         }
     }
 
-    /// Attaches the owner's browser. This is the only way a paid session starts: the call opens
-    /// one when a browser is attached and the caps and hold allow it. A later join replaces the
-    /// earlier browser, whose call ID then ends.
-    async fn join(&self) -> Result<Value, String> {
+    /// Atomically attaches a browser to the settings it reviewed and, when replacing a browser,
+    /// only to the specific attachment it agreed to replace.
+    async fn join(&self, reviewed: Option<JoinParams>) -> Result<Value, String> {
         let on = self.on().map_err(|why| format!("voice is off: {why}"))?;
         if let Some(reason) = self.host.held().await.map_err(|e| e.0)? {
             return Err(format!(
                 "voice is held: {reason}; restart voice before starting a call"
             ));
         }
-        let id = crate::host::random_hex(16);
+        if reviewed.is_some() {
+            offer::reviewable(&on.settings)?;
+            let (day, total) = self
+                .host
+                .ledger(&on.settings.zone)
+                .await
+                .map_err(|_| "voice ledger is unreadable")?;
+            offer::within_caps(&on.settings, &day, total)?;
+        }
+        let id = offer::token().ok_or("could not issue a voice call token")?;
+        let replacement = offer::token().ok_or("could not issue a voice replacement token")?;
         let mut line = lock(&self.line);
         let Some(l) = line.as_mut() else {
             return Err("voice is not running".into());
         };
+        let config = self.config.borrow();
+        if !l.matches(&config.voice) || l.on != on {
+            return Err("voice settings changed; review the current offer".into());
+        }
+        if let Some(p) = reviewed {
+            if l.offer_id.as_deref() != Some(p.offer_id.as_str()) {
+                return Err("voice offer changed; review it again".into());
+            }
+            if l.replacement() != p.replace.as_deref() {
+                return Err("the browser call changed; review it before replacing it".into());
+            }
+            let status = l.status.borrow();
+            if status.held.is_some() {
+                return Err("voice is held; only the local owner can restart it".into());
+            }
+            if l.browser.is_none() && status.present {
+                return Err("the previous voice call is disconnecting".into());
+            }
+        }
         while l.play.try_recv().is_ok() {}
         l.browser = Some(Browser {
             id: id.clone(),
+            replacement,
             last: Instant::now(),
             seq: None,
             cleared: l.status.borrow().cleared,
         });
+        l.offer_id = offer::token();
         l.presence.send_replace(true);
-        let mut out = offer(&on);
+        drop(config);
+        drop(line);
+        let mut out = offer::fields(&on.settings);
         if let Some(o) = out.as_object_mut() {
             o.insert("call".into(), json!(id));
             o.insert("sample_rate".into(), json!(SAMPLE_RATE));
@@ -501,7 +569,8 @@ impl<R: Runtime> Voice<R> {
             "flush": flush,
             "present": status.present,
             "state": status.state,
-            "held": status.held,
+            "held": status.held.as_deref().map(crate::host::voice::display),
+            "capped": status.capped,
         }))
     }
 
@@ -544,18 +613,31 @@ impl<R: Runtime> Voice<R> {
             );
         }
         let on = self.on().ok();
+        let mut denied = None;
         if let Some(on) = &on {
-            if let Value::Object(o) = offer(on) {
+            denied = offer::reviewable(&on.settings).err();
+            if let Value::Object(o) = offer::fields(&on.settings) {
                 for (k, v) in o {
                     put(&k, v);
                 }
             }
             match self.host.held().await {
-                Ok(h) => put("held", json!(h)),
-                Err(e) => put("held", json!(format!("unreadable: {}", e.0))),
+                Ok(h) => {
+                    if h.is_some() {
+                        denied = Some("voice is held; only the local owner can restart it".into());
+                    }
+                    put("held", json!(h));
+                }
+                Err(_) => {
+                    denied = Some("voice hold is unreadable".into());
+                    put("held", json!(&denied));
+                }
             }
             match self.host.ledger(&on.settings.zone).await {
                 Ok((day, total)) => {
+                    if denied.is_none() {
+                        denied = offer::within_caps(&on.settings, &day, total).err();
+                    }
                     put(
                         "today",
                         json!({
@@ -567,19 +649,46 @@ impl<R: Runtime> Voice<R> {
                     );
                     put("total_speech_seconds", json!(total));
                 }
-                Err(e) => put("ledger_error", json!(e.0)),
+                Err(_) => {
+                    if denied.is_none() {
+                        denied = Some("voice ledger is unreadable".into());
+                    }
+                    put("ledger_error", json!("voice ledger is unreadable"));
+                }
             }
             let waiting = self.host.replies().await.map_or(0, |r| r.len());
             put("replies_waiting", json!(waiting));
         }
-        if let Some(l) = lock(&self.line).as_ref() {
+        let line = lock(&self.line);
+        let mut offer_id = None;
+        let mut active_call = None;
+        if let Some(l) = line.as_ref() {
             let s = l.status.borrow();
             put("browser", json!(l.browser.is_some()));
             put("call", json!(s.state));
             put("present", json!(s.present));
+            put("capped", json!(s.capped));
+            active_call = l.replacement();
+            if denied.is_none() {
+                if s.held.is_some() {
+                    denied = Some("voice is held; only the local owner can restart it".into());
+                } else if l.browser.is_none() && s.present {
+                    denied = Some("the previous voice call is disconnecting".into());
+                } else if on.as_ref().is_some_and(|on| *on == l.on)
+                    && l.matches(&self.config.borrow().voice)
+                {
+                    offer_id = l.offer_id.as_deref();
+                }
+            }
         } else {
             put("browser", json!(false));
         }
+        if offer_id.is_none() && denied.is_none() {
+            denied = Some(state.reason.unwrap_or_else(|| "voice is not ready".into()));
+        }
+        put("offer_id", json!(offer_id));
+        put("active_call", json!(active_call));
+        put("offer_reason", json!(denied));
         Value::Object(out)
     }
 }

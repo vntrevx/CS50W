@@ -13,6 +13,7 @@ mod run;
 mod schedule;
 mod stream;
 pub(crate) mod update;
+mod web;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -329,6 +330,7 @@ impl Jobs {
                 held: row.is_some_and(|r| r.held),
                 consumed: row.is_some_and(|r| r.consumed),
                 needs_ack: row.is_some_and(|r| r.needs_ack),
+                web_enable: web::can_enable(&config, job),
                 next_due_ms: row.and_then(|r| r.next_due_ms).filter(|_| job.enabled),
                 skipped: row.map_or(0, |r| r.skipped),
                 error_streak: ticks.get(name).map_or(0, |t| t.0),
@@ -360,13 +362,18 @@ impl Jobs {
             .get(name)
             .cloned()
             .ok_or_else(|| JobsError::NotFound(name.into()))?;
+        self.run_dry_job(&job).await
+    }
+
+    async fn run_dry_job(&self, job: &Arc<Job>) -> Result<Vec<EventRecord>, JobsError> {
+        let name = &job.name;
         if *self.ctx.shutdown.borrow() {
             return Err(JobsError::Stopped);
         }
         if !self.ctx.claim(name) {
             return Err(JobsError::Busy(name.into()));
         }
-        let result = perform(&self.ctx, &job, None, true, false).await;
+        let result = perform(&self.ctx, job, None, true, false).await;
         self.ctx.release(name);
         result
     }
@@ -399,6 +406,11 @@ impl Jobs {
             .get(name)
             .cloned()
             .ok_or_else(|| JobsError::NotFound(name.into()))?;
+        self.resume_job(&job, ack, false).await
+    }
+
+    async fn resume_job(&self, job: &Job, ack: bool, web_only: bool) -> Result<(), JobsError> {
+        let name = job.name.as_str();
         if self.ctx.is_running(name) {
             return Err(JobsError::Busy(name.into()));
         }
@@ -418,6 +430,21 @@ impl Jobs {
             return Err(JobsError::Refused(format!(
                 "job '{name}' had a run broken off; resume it with --ack (that occurrence is not repeated)"
             )));
+        }
+        if web_only {
+            let config = self.ctx.config();
+            if !config.jobs.get(name).is_some_and(|current| {
+                std::ptr::eq(current.as_ref(), job) && web::can_enable(&config, current)
+            }) {
+                return Err(JobsError::Refused(format!(
+                    "job '{name}' configuration changed; read the job list and try again"
+                )));
+            }
+            if !row.held || ack != row.needs_ack {
+                return Err(JobsError::Refused(format!(
+                    "job '{name}' hold changed; read the job list before resuming"
+                )));
+            }
         }
         let now = now_ms();
         let next = match &job.trigger {

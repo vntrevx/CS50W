@@ -252,6 +252,7 @@ pub(crate) enum HostWrite {
     Settle {
         target: String,
         inbox_id: i64,
+        delivery_id: String,
         confirm: bool,
     },
     /// Ends a target's unsent rows: they belonged to a run that is over (a closed lane's notes).
@@ -395,6 +396,7 @@ pub(super) fn write(
         HostWrite::Settle {
             target,
             inbox_id,
+            delivery_id,
             confirm,
         } => {
             let (to, delivery) = if *confirm {
@@ -404,12 +406,12 @@ pub(super) fn write(
             };
             let rows = tx.execute(
                 &format!(
-                    "UPDATE inbox SET state = '{to}', delivery_id = {delivery}, updated_ms = ?3 \
-                     WHERE id = ?1 AND target = ?2 AND state = 'in_doubt'"
+                    "UPDATE inbox SET state = '{to}', delivery_id = {delivery}, updated_ms = ?4 \
+                     WHERE id = ?1 AND target = ?2 AND delivery_id = ?3 AND state = 'in_doubt'"
                 ),
-                params![inbox_id, target, now],
+                params![inbox_id, target, delivery_id, now],
             )?;
-            if *confirm {
+            if rows == 1 && *confirm {
                 remember_identities(tx, &format!("id = {inbox_id}"), now)?;
             }
             Ok(HostDone::Rows(rows))
@@ -951,6 +953,7 @@ mod tests {
             .host(HostWrite::Settle {
                 target: "lead".into(),
                 inbox_id: id,
+                delivery_id: "d1".into(),
                 confirm: false,
             })
             .await
@@ -962,6 +965,7 @@ mod tests {
             .host(HostWrite::Settle {
                 target: "lead".into(),
                 inbox_id: once_id(&rows, "x:1"),
+                delivery_id: "d1".into(),
                 confirm: true,
             })
             .await

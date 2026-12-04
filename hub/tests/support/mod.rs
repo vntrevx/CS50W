@@ -753,6 +753,11 @@ impl LeadBridge {
             let v = hub.json(&["lead", "status", "--json"]);
             (v["phase"] == "live").then(|| v["session"]["session_id"].clone())
         });
+        Self::connect_session(hub, session)
+    }
+
+    /// Connects to an explicitly observed fake OMP session through its reconnect credential.
+    pub fn connect_session(hub: &TestHub, session: Value) -> (Self, Value) {
         let file = hub
             .root
             .join(format!("bin/omp-data/bridge-{}", session.as_str().unwrap()));

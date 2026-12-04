@@ -25,6 +25,11 @@
           <span class="topbar-title" id="room-title">Lead 대화</span>
           <div class="topbar-tools" id="topbar-tools">
             <span class="connection" id="connection" role="status">연결 확인 중</span>
+            <button class="action secondary" id="approvals-open" type="button" aria-haspopup="dialog" aria-controls="approvals" hidden>승인·질문함</button>
+            <button class="action secondary" id="recovery-open" type="button" aria-haspopup="dialog" aria-controls="recovery" hidden>전달 복구</button>
+            <button class="action secondary" id="lanes-open" type="button" aria-haspopup="dialog" aria-controls="lanes" hidden>Lane 작업</button>
+            <button class="action secondary" id="operations-open" type="button" aria-haspopup="dialog" aria-controls="operations" hidden>운영</button>
+            <button class="action secondary" id="voice-open" type="button" aria-haspopup="dialog" aria-controls="voice" hidden>음성 통화</button>
             <button class="action secondary" id="reconnect" type="button" hidden>다시 연결</button>
             <button class="action secondary" id="forget" type="button" hidden>이 브라우저 연결 해제</button>
           </div>
@@ -37,9 +42,15 @@
             <p class="hero-label">Cataly 작업공간</p>
             <h1 class="hero-title">무엇을 함께 할까요?</h1>
             <p class="hero-copy">이곳에서 요청을 보내면 내 컴퓨터의 OMP 세션이 작업을 이어갑니다.</p>
+            <details id="first-run" class="pair-panel" hidden>
+              <summary>처음 설정하기</summary>
+              <p>허브가 실행되는 컴퓨터에서 <code>cataly doctor</code>로 설정 파일과 OMP 확장을 확인하세요.</p>
+              <p>인증한 모델의 이름을 <code>provider/id</code> 자리에 넣어 실행하세요. 설정 내용을 검토한 뒤 적용하세요.</p>
+              <code>cataly setup --lead-model provider/id --backup off --service off --approvals off</code>
+            </details>
             <form class="pair-panel" id="pair" hidden>
               <h2>이 브라우저 연결</h2>
-              <p>Cataly가 실행되는 컴퓨터에서 <code>gate pair</code>를 실행해 연결 코드를 받으세요.</p>
+              <p>Cataly가 실행되는 컴퓨터에서 <code>cataly pair</code>를 실행해 이 브라우저의 연결 코드를 받으세요.</p>
               <div class="pair-fields">
                 <label class="field">연결 코드
                   <input class="token" id="token" type="password" autocomplete="off" spellcheck="false" required readonly>
@@ -52,15 +63,172 @@
         </section>
         <footer class="footer" id="footer" hidden>
           <div class="content" id="footer-content">
+            <input id="upload-files" type="file" multiple hidden>
             <form class="composer" id="composer">
+              <div class="composer-context" id="composer-quote" hidden>
+                <button class="chip" id="composer-source" type="button"></button>
+                <button class="chip" id="composer-unquote" type="button">인용 제거</button>
+              </div>
               <label class="field">요청
                 <textarea class="draft" id="draft" rows="2" placeholder="어떤 작업을 맡길까요?" aria-describedby="send-help" maxlength="16000"></textarea>
               </label>
-              <button class="action" id="send" type="submit" disabled>보내기</button>
+              <div class="composer-actions">
+                <button class="action secondary" id="attach-files" type="button" aria-describedby="upload-help">첨부</button>
+                <button class="action" id="send" type="submit" disabled>보내기</button>
+              </div>
+              <span class="visually-hidden" id="upload-help">최대 4개, 합계 448 KiB까지 첨부할 수 있어요.</span>
+              <ul class="composer-files" id="composer-files" aria-label="보낼 첨부 파일" hidden></ul>
+              <div class="composer-context" id="composer-progress" hidden>
+                <p class="help" id="composer-status" role="status"></p>
+                <button class="chip" id="cancel-upload" type="button" hidden>파일 읽기 취소</button>
+                <button class="chip" id="clear-restored-draft" type="button" hidden>복원한 초안 지우기</button>
+              </div>
             </form>
             <p class="help" id="send-help" role="status"><span id="hint"></span><span class="model-label" id="model"></span></p>
           </div>
         </footer>
+        <dialog class="approvals-dialog" id="recovery" aria-labelledby="recovery-title">
+          <header class="approvals-header">
+            <h2 id="recovery-title">전달 복구</h2>
+            <form method="dialog"><button class="action secondary" type="submit" autofocus>닫기</button></form>
+          </header>
+          <div class="approvals-body">
+            <button class="action secondary" type="button" data-recovery="refresh">목록 새로고침</button>
+            <p class="approvals-outcome" id="recovery-status" role="status"></p>
+            <h3>현재 대화방</h3>
+            <div id="recovery-hold"></div>
+            <h3>Lead 수신 확인</h3>
+            <p class="approvals-scope">모든 방의 전달 기록입니다. Lead 대화에서 실제 도착 여부를 확인한 뒤 선택하세요. 도착한 메시지를 다시 보내면 작업이 중복될 수 있어요.</p>
+            <ul class="approvals-list" id="recovery-list"></ul>
+          </div>
+        </dialog>
+        <dialog class="approvals-dialog" id="approvals" aria-labelledby="approvals-title" aria-describedby="approvals-scope">
+          <header class="approvals-header">
+            <h2 id="approvals-title">소유자 전용 승인·질문함</h2>
+            <form method="dialog"><button class="action secondary" id="approvals-close" type="submit" autofocus>닫기</button></form>
+          </header>
+          <div class="approvals-body" role="region" aria-label="승인과 질문 목록" tabindex="0">
+            <p class="approvals-scope" id="approvals-scope">지금 열어 둔 대화방과 관계없이, Lead와 Lane의 도구 권한 요청과 웹에서 답할 수 있는 질문을 확인할 수 있어요.</p>
+            <div class="approvals-controls">
+              <button class="action secondary" id="approvals-refresh" type="button">목록 새로고침</button>
+              <button class="action secondary" id="approvals-reconnect" type="button" hidden>다시 연결</button>
+            </div>
+            <p id="approvals-status" class="approvals-status" role="status"></p>
+            <p id="approvals-outcome" class="approvals-outcome" role="status"></p>
+            <ul id="approvals-list" class="approvals-list" role="list" aria-label="대기 중인 도구 권한 요청"></ul>
+            <section class="owner-forms" aria-labelledby="owner-forms-title">
+              <h3 id="owner-forms-title">질문과 입력 요청</h3>
+              <p id="owner-forms-status" class="approvals-status" role="status" tabindex="-1"></p>
+              <p id="owner-forms-local" class="approvals-status" role="status" hidden></p>
+              <ul id="owner-forms-list" class="approvals-list" role="list" aria-label="대기 중인 웹 질문"></ul>
+            </section>
+          </div>
+        </dialog>
+        <dialog class="approvals-dialog lane-dialog" id="lanes" aria-labelledby="lanes-title">
+          <header class="approvals-header">
+            <h2 id="lanes-title">Lane 작업</h2>
+            <form method="dialog"><button class="action secondary">닫기</button></form>
+          </header>
+          <div class="approvals-body" role="region" aria-label="Lane 작업과 검수" tabindex="0">
+            <p class="approvals-status" id="lanes-status" role="status"></p>
+            <p class="approvals-outcome" id="lanes-outcome" role="status"></p>
+            <div id="lanes-receipt"></div>
+            <button class="action secondary" id="lanes-reconnect" type="button" hidden>다시 연결</button>
+            <section id="lanes-board" aria-label="작업 보드">
+              <div class="approvals-controls">
+                <button class="action secondary" id="lanes-refresh" type="button">목록 새로고침</button>
+              </div>
+              <div class="approvals-controls lane-tabs" id="lanes-tabs" role="group" aria-label="작업 상태별 목록">
+                <button class="action secondary" id="lanes-active" type="button" data-lane-category="active" aria-pressed="true">열린 작업</button>
+                <button class="action secondary" id="lanes-queued" type="button" data-lane-category="queued" aria-pressed="false">대기열</button>
+                <button class="action secondary" id="lanes-archived" type="button" data-lane-category="archived" aria-pressed="false">보관 목록</button>
+              </div>
+              <div id="lanes-detail"></div>
+              <div id="lanes-actions" hidden>
+                <label class="field" id="lanes-note-field" hidden>검수 의견 또는 보완 지시
+                  <textarea class="draft" id="lanes-note" rows="2" maxlength="2000"></textarea>
+                </label>
+                <div class="approval-actions" id="lanes-action-buttons"></div>
+              </div>
+              <div id="lanes-list"></div>
+              <div class="approvals-controls" id="lanes-pages" role="group" aria-label="작업 목록 페이지 이동">
+                <button class="action secondary" id="lanes-previous" type="button" data-lane-page="previous" hidden>이전 페이지</button>
+                <button class="action secondary" id="lanes-next" type="button" data-lane-page="next" hidden>다음 페이지</button>
+              </div>
+            </section>
+            <form id="lanes-create" class="lane-create" hidden>
+              <h3>요청에서 Lane 열기</h3>
+              <p id="lanes-source"></p>
+              <fieldset id="lanes-create-fields">
+                <legend class="visually-hidden">작업 설정</legend>
+                <label class="field">작업 키
+                  <input class="token" id="lanes-key" required maxlength="61" autocomplete="off" spellcheck="false" placeholder="예: fix-layout">
+                </label>
+                <label class="field">제목
+                  <input class="token" id="lanes-name" required autocomplete="off">
+                </label>
+                <label class="field">작업 지시
+                  <textarea class="draft" id="lanes-task" rows="4" required></textarea>
+                </label>
+                <label class="field">완료를 확인할 파일 경로 (작업 디렉터리 기준)
+                  <input class="token" id="lanes-path" required spellcheck="false" placeholder="예: report.md">
+                </label>
+                <label class="field">설정된 저장소 별칭 (선택)
+                  <input class="token" id="lanes-repo" list="lanes-repos" maxlength="128" spellcheck="false">
+                  <datalist id="lanes-repos"></datalist>
+                </label>
+                <label class="field">설정된 워커 이름 (선택, 저장소 필요)
+                  <input class="token" id="lanes-worker" list="lanes-workers" maxlength="128" spellcheck="false">
+                  <datalist id="lanes-workers"></datalist>
+                </label>
+                <button class="action" type="submit">Lane 열기</button>
+              </fieldset>
+              <button class="action secondary" id="lanes-back" type="button">작업 보드 보기</button>
+            </form>
+          </div>
+        </dialog>
+        <dialog class="approvals-dialog" id="operations" aria-labelledby="operations-title">
+          <header class="approvals-header">
+            <h2 id="operations-title">운영</h2>
+            <form method="dialog"><button class="action secondary" type="submit" autofocus>닫기</button></form>
+          </header>
+          <div class="approvals-body" role="region" aria-label="운영 도구" tabindex="0">
+            <div class="approvals-controls" role="group" id="ops-tabs" aria-label="운영 화면 선택">
+              <button class="action secondary" type="button" data-ops-tab="overview" aria-controls="op-overview" aria-pressed="true">상태·작업</button>
+              <button class="action secondary" type="button" data-ops-tab="alerts" aria-controls="op-alerts" aria-pressed="false">알림</button>
+              <button class="action secondary" type="button" data-ops-tab="models" aria-controls="op-models" aria-pressed="false">모델</button>
+            </div>
+            <p id="ops-status" class="approvals-outcome" role="status"></p>
+            <section id="op-overview" aria-label="상태와 작업"></section>
+            <section id="op-alerts" aria-label="알림" hidden></section>
+            <section id="op-models" aria-label="모델" hidden></section>
+          </div>
+        </dialog>
+        <dialog class="approvals-dialog voice-dialog" id="voice" aria-labelledby="voice-title">
+          <header class="approvals-header">
+            <h2 id="voice-title">음성 통화</h2>
+            <form method="dialog"><button class="action secondary" autofocus>닫기</button></form>
+          </header>
+          <div class="approvals-body" role="region" aria-label="통화 설정과 노트" tabindex="0">
+            <p id="voice-status" role="status"></p>
+            <p id="voice-offer" class="approval-message" hidden></p>
+            <label id="voice-consent-field" class="voice-consent" hidden>
+              <input id="voice-consent" type="checkbox">
+              <span id="voice-consent-text"></span>
+            </label>
+            <div class="approvals-controls">
+              <button class="action" type="button" id="voice-start" hidden disabled>마이크 켜고 통화 시작</button>
+              <button class="action" type="button" id="voice-end" hidden>통화 종료</button>
+              <button class="action secondary" type="button" id="voice-refresh">상태·노트 새로고침</button>
+            </div>
+            <p class="approval-origin">창을 닫으면 통화와 마이크가 꺼집니다. 다시 열어도 통화는 자동으로 시작하지 않습니다.</p>
+            <section aria-labelledby="voice-notes-title">
+              <h3 id="voice-notes-title">통화 노트</h3>
+              <p class="approval-origin" id="voice-notes-empty"></p>
+              <ul class="approvals-list" id="voice-notes"></ul>
+            </section>
+          </div>
+        </dialog>
       </main>
     </div>
   </div>

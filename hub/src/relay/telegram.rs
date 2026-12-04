@@ -14,7 +14,7 @@
 //! - Gate and normalise (TELE req. 24-28): the owner, not a bot, in his DM or the group and topic;
 //!   live-location edits are dropped. An edit is handed off as its own request; the room is the chat,
 //!   or `<chat>:<topic>` in a forum (General is topic 1); the queue order is the update ID.
-//! - Send (TELE req. 30-33): markdown split as Discord's is, at 4096 UTF-16 units, each part sent as
+//! - Send (TELE req. 30-33): markdown split at 4096 UTF-16 units, each part sent as
 //!   Telegram HTML; a part whose markup Telegram refuses goes once more as plain text. Only to the
 //!   owner's DM, the configured group and topic or a listed chat. An uncertain part is never sent
 //!   again.

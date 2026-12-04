@@ -28,15 +28,29 @@ pub(crate) mod method {
     pub(crate) const WEB_FILE: &str = "web.file";
     pub(crate) const WEB_ANSWER: &str = "web.answer";
     pub(crate) const WEB_DIALOGS: &str = "web.dialogs";
+    pub(crate) const WEB_APPROVALS: &str = "web.approvals";
+    pub(crate) const WEB_APPROVAL_DECIDE: &str = "web.approval.decide";
+    pub(crate) const WEB_FORMS: &str = "web.forms";
+    pub(crate) const WEB_FORM_RESPOND: &str = "web.form.respond";
+    pub(crate) const WEB_LANES: &str = "web.lanes";
+    pub(crate) const WEB_LANE_DETAIL: &str = "web.lane.detail";
+    pub(crate) const WEB_LANE_ACTION: &str = "web.lane.action";
     pub(crate) const WEB_STATUS: &str = "web.status";
     pub(crate) const WEB_RELEASE: &str = "web.release";
     pub(crate) const WEB_PANEL: &str = "web.panel";
     pub(crate) const WEB_MUTE: &str = "web.mute";
+    pub(crate) const WEB_ALERTS: &str = "web.alerts";
+    pub(crate) const WEB_ALERT_READ: &str = "web.alert.read";
+    pub(crate) const WEB_JOB_PREVIEW: &str = "web.job.preview";
+    pub(crate) const WEB_JOB_ENABLE: &str = "web.job.enable";
+    pub(crate) const WEB_LIMITS: &str = "web.limits";
+    pub(crate) const WEB_LEAD_START: &str = "web.lead.start";
     pub(crate) const WEB_MODELS: &str = "web.models";
     pub(crate) const WEB_MODEL_SET: &str = "web.model.set";
     /// The panel's details refresh for one worker: its light check, within its cooldown and
     /// backoff (`Workers::check_now`).
     pub(crate) const WEB_WORKER_CHECK: &str = "web.worker.check";
+    pub(crate) const WEB_LANE_OPEN: &str = "web.lane.open";
     /// Every lane operation; `params.op` names it (LANE, EVR, COORD of milestone 3a).
     pub(crate) const LANE: &str = "lane";
     pub(crate) const STATS: &str = "stats";
@@ -77,6 +91,7 @@ pub(crate) mod method {
     pub(crate) const HUB_STOP: &str = "hub.stop";
     pub(crate) const VOICE_STATUS: &str = "voice.status";
     pub(crate) const VOICE_JOIN: &str = "voice.join";
+    pub(crate) const WEB_VOICE_JOIN: &str = "web.voice.join";
     pub(crate) const VOICE_AUDIO: &str = "voice.audio";
     pub(crate) const VOICE_LEAVE: &str = "voice.leave";
     pub(crate) const VOICE_NOTES: &str = "voice.notes";
@@ -426,11 +441,18 @@ pub(crate) struct LeadParams {
     pub(crate) request_id: Option<String>,
     /// A quiet note: it waits for the next wake.
     pub(crate) quiet: bool,
-    pub(crate) index: Option<usize>,
     pub(crate) model: Option<String>,
     pub(crate) dialog: Option<String>,
     pub(crate) answer: Option<Value>,
     pub(crate) after: Option<u64>,
+}
+
+/// The native CLI names the current index; browser actions name the inspected delivery.
+#[derive(Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Settlement {
+    Exact { inbox_id: i64, delivery_id: String },
+    Index { index: usize },
 }
 
 /// Wire copies of the host figures (kept apart so the readers stay internal types).
@@ -597,6 +619,9 @@ pub(crate) struct JobView {
     pub(crate) held: bool,
     pub(crate) consumed: bool,
     pub(crate) needs_ack: bool,
+    /// Whether this configuration can be resumed from the browser, independently of its hold.
+    #[serde(default)]
+    pub(crate) web_enable: bool,
     pub(crate) next_due_ms: Option<i64>,
     pub(crate) skipped: i64,
     pub(crate) error_streak: i64,

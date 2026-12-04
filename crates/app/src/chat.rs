@@ -10,13 +10,13 @@ use serde_json::{Value, json};
 const fn lead_state(view: &StatusView) -> LeadState {
     match view.phase {
         Phase::Asleep => LeadState::Ready, // Owner input wakes a sleeping Lead.
-        Phase::NotStarted | Phase::Stopped | Phase::Held => LeadState::Unavailable,
+        Phase::NotStarted | Phase::Stopped => LeadState::Stopped,
+        Phase::Held => LeadState::Unavailable,
         Phase::Starting | Phase::Unknown => LeadState::Unknown,
         Phase::Live => match &view.session {
             Some(snapshot) => match (&snapshot.status, snapshot.input_blocked) {
-                (SessionState::Blocked | SessionState::Error, _) | (_, Some(true)) => {
-                    LeadState::Unavailable
-                }
+                (SessionState::Error, _) => LeadState::Unavailable,
+                (SessionState::Blocked, _) | (_, Some(true)) => LeadState::Blocked,
                 (SessionState::Idle, _) => LeadState::Ready,
                 (SessionState::Working, _) => LeadState::Working,
                 (SessionState::Unknown, _) => LeadState::Unknown,
@@ -278,6 +278,7 @@ impl History {
 
     fn status(&mut self, workspace: &mut Workspace, view: StatusView) -> Option<SessionKey> {
         workspace.lead = lead_state(&view);
+        workspace.lead_session = view.session.as_ref().filter(|_| matches!(view.phase, Phase::Live)).map(|s| s.key.clone());
         workspace.read_notice = view.notice;
         workspace.model = None;
         workspace

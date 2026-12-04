@@ -9,6 +9,7 @@ mod workspace;
 
 pub use workspace::{Connection, LeadState, Workspace};
 
+use crate::approvals::Decision;
 use crate::board::Saved;
 use crate::ops;
 use workspace::Pending;
@@ -44,17 +45,27 @@ pub enum Cmd {
     Pair(String),
     Reconnect,
     Forget,
-    Send(String),
+    Send(ops::SendMessage),
     /// Show this room (created by its first message when new).
     Room(String),
     Act(Act),
+    Lane(crate::lane_board::LaneIntent),
+    Ops(ops::Call),
+    RefreshOps,
+    RefreshApprovals,
+    DecideApproval { ticket: String, decision: Decision },
+    RespondForm { ticket: String, answer: crate::approvals::FormAnswer },
 }
 
 /// A button inside the shown room.
 pub enum Act {
     Older,
+    RecoveryRefresh,
+    ReleaseRoom { room: String, position: i64, reason: String },
+    SettleReceipt { inbox_id: i64, delivery_id: String, confirm: bool },
     File { post: i64, index: u32 },
-    Option { question: String, option: u8 },
+    Source(ops::PostRef),
+    Answer { post: ops::PostRef, question: String, choice: ops::Choice },
 }
 
 enum End {
@@ -135,7 +146,19 @@ pub(crate) async fn run(
                 link.select_room(&room);
                 continue;
             }
-            Cmd::Pair(_) | Cmd::Act(_) => continue,
+            Cmd::Act(Act::Source(target)) => {
+                link.select_room(&target.room);
+                if !link.workspace.messages.focus_post(&target) {
+                    link.workspace.board.set_notice(true, "연결한 뒤 원본 메시지를 열어 주세요.".into());
+                    link.workspace.update_notice();
+                    link.render();
+                }
+                continue;
+            }
+            Cmd::Pair(_) | Cmd::Act(_) | Cmd::RefreshApprovals | Cmd::DecideApproval { .. }
+            | Cmd::RespondForm { .. } | Cmd::Lane(_) | Cmd::Ops(_) | Cmd::RefreshOps => {
+                continue;
+            }
         };
 
         // A restored or local session keeps the workspace in place while it connects.
@@ -144,6 +167,7 @@ pub(crate) async fn run(
         link.connection(Connection::Connecting, None);
         let end = match link.connect(&candidate).await {
             Ok(socket) => {
+                link.view.voice_authenticated(&candidate);
                 // The local marker is not a credential and is fetched again on every load.
                 let notice = if pairing {
                     let notice = save_token(&candidate).err();
@@ -203,61 +227,65 @@ impl Link<'_> {
         self.render();
     }
 
-    /// Shows the room saved by an earlier page and the request it left unsettled, marked
-    /// uncertain; sending that same text again reuses its request ID.
+    /// Restore the tab's unresolved request identities without restoring or storing file bytes.
     fn restore_room(&mut self) {
         let saved = storage().and_then(|s| s.get_item(ROOM_KEY).ok().flatten());
         if let Some(room) = saved.filter(|room| ops::valid_room(room)) {
             self.workspace.board.room = room;
         }
-        self.workspace
-            .messages
-            .set_live(!self.workspace.board.in_thread());
-        let pending = storage()
-            .and_then(|s| s.get_item(PENDING_KEY).ok().flatten())
-            .and_then(|json| serde_json::from_str::<Pending>(&json).ok())
-            .filter(|p| ops::valid_room(&p.room));
-        if let Some(p) = &pending
-            && p.room == self.workspace.board.room
-        {
-            self.workspace
-                .messages
-                .show_sending(p.request_id.clone(), &p.text);
-            self.workspace.messages.doubt_sending();
-            self.workspace.send_notice = Some(SEND_UNCERTAIN.into());
-            self.workspace.update_notice();
-            self.view.restore_draft(&p.text);
-        }
-        self.workspace.pending = pending;
+        self.workspace.messages.set_live(!self.workspace.board.in_thread());
+        self.workspace.pending = load_pending();
+        self.show_pending();
         self.render();
+        if let Some(pending) = self.workspace.pending.iter().rev()
+            .find(|p| p.room == self.workspace.board.room)
+        {
+            self.view.restore_draft(&pending.draft);
+        }
+    }
+
+    fn show_pending(&mut self) {
+        let workspace = &mut self.workspace;
+        let mut waiting = false;
+        for p in &workspace.pending {
+            if p.room == workspace.board.room && !workspace.messages.has_request(&p.request_id) {
+                workspace.messages.show_sending(p.request_id.clone(), p.draft.summary());
+                workspace.messages.doubt_sending();
+                waiting = true;
+            }
+        }
+        workspace.send_notice = waiting.then(|| SEND_UNCERTAIN.into());
+        workspace.update_notice();
+    }
+
+    fn reconcile_posts(&mut self) {
+        let confirmed = self.workspace.reconcile_posts();
+        if !confirmed.is_empty() {
+            for pending in confirmed {
+                self.view.confirm_draft(&pending.draft);
+            }
+            save_pending(&self.workspace.pending);
+        }
     }
 
     /// Shows `room`; nothing of the previous room stays on screen.
     fn select_room(&mut self, room: &str) -> bool {
         // The preview belongs to the room it was proven for.
         self.history.end_preview(&mut self.workspace);
-        let workspace = &mut self.workspace;
-        let changed = workspace.board.select_room(&mut workspace.messages, room);
+        let changed = self.workspace.board.select_room(&mut self.workspace.messages, room);
         if changed {
             if let Some(storage) = storage() {
                 drop(storage.set_item(ROOM_KEY, room));
             }
-            if let Some(p) = &workspace.pending
-                && p.room == workspace.board.room
-            {
-                workspace
-                    .messages
-                    .show_sending(p.request_id.clone(), &p.text);
-                workspace.messages.doubt_sending();
-            }
+            self.show_pending();
         } else if !ops::valid_room(room) {
-            workspace.board.set_notice(
+            self.workspace.board.set_notice(
                 true,
                 "대화방 이름은 영문자나 숫자로 시작하고 영문자, 숫자, . @ _ - 만 쓸 수 있어요."
                     .into(),
             );
         }
-        workspace.update_notice();
+        self.workspace.update_notice();
         self.render();
         changed
     }
@@ -275,7 +303,9 @@ impl Link<'_> {
     fn connection(&mut self, connection: Connection, notice: Option<String>) {
         let view = &mut self.workspace;
         view.connection = connection;
+        view.messages.set_connected(connection == Connection::Connected);
         view.lead = LeadState::Unknown;
+        view.lead_session = None;
         view.model = None;
         view.connection_notice = notice;
         view.read_notice = None;
@@ -295,10 +325,11 @@ impl Link<'_> {
         let mut fresh = Workspace::new(false);
         fresh.connection = connection;
         view.messages.reset();
+        view.messages.set_connected(false);
         view.board.disconnect();
         std::mem::swap(&mut fresh.messages, &mut view.messages);
         std::mem::swap(&mut fresh.board, &mut view.board);
-        fresh.pending = view.pending.take();
+        fresh.pending = std::mem::take(&mut view.pending);
         fresh.submitted = view.submitted;
         fresh.finished = view.finished;
         fresh.send_notice = view
@@ -377,7 +408,9 @@ impl Link<'_> {
                         ),
                         Some(Cmd::Room(room)) => drop(self.select_room(&room)),
                         Some(Cmd::Forget) => return Err(End::Command(Cmd::Forget)),
-                        Some(Cmd::Pair(_) | Cmd::Reconnect | Cmd::Act(_)) => {}
+                        Some(Cmd::Pair(_) | Cmd::Reconnect | Cmd::Act(_)
+                            | Cmd::RefreshApprovals | Cmd::DecideApproval { .. } | Cmd::RespondForm { .. }
+                            | Cmd::Lane(_) | Cmd::Ops(_) | Cmd::RefreshOps) => {}
                         None => return Err(End::Quit),
                     },
                 }
@@ -463,16 +496,44 @@ fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok()?
 }
 
-/// Remembers the unsettled request, or forgets it once the hub settled it.
-fn save_pending(pending: Option<&Pending>) {
-    let Some(storage) = storage() else {
-        return;
+/// A tab keeps its own unresolved writes across reconnect and reload.
+fn pending_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.session_storage().ok()?
+}
+
+fn load_pending() -> Vec<Pending> {
+    let records = pending_storage().and_then(|s| s.get_item(PENDING_KEY).ok().flatten());
+    let mut pending = if let Some(json) = records {
+        serde_json::from_str::<Vec<Pending>>(&json).unwrap_or_default()
+    } else {
+        // Preserve the pre-upload client's one outstanding text request on upgrade.
+        let legacy = storage().and_then(|s| s.get_item(PENDING_KEY).ok().flatten())
+            .and_then(|json| serde_json::from_str::<Pending>(&json).ok());
+        let migrated: Vec<_> = legacy.into_iter().collect();
+        if !migrated.is_empty() && save_pending(&migrated)
+            && let Some(storage) = storage()
+        {
+            drop(storage.remove_item(PENDING_KEY));
+        }
+        migrated
     };
-    let saved = pending.and_then(|p| serde_json::to_string(p).ok());
-    drop(match saved {
-        Some(json) => storage.set_item(PENDING_KEY, &json),
-        None => storage.remove_item(PENDING_KEY),
-    });
+    pending.retain(|p| ops::valid_room(&p.room));
+    pending.truncate(workspace::PENDING_MAX);
+    pending
+}
+
+/// Remembers request identities; actual attachment bytes never enter browser storage.
+fn save_pending(pending: &[Pending]) -> bool {
+    let Some(storage) = pending_storage() else {
+        return false;
+    };
+    if pending.is_empty() {
+        storage.remove_item(PENDING_KEY).is_ok()
+    } else if let Ok(json) = serde_json::to_string(pending) {
+        storage.set_item(PENDING_KEY, &json).is_ok()
+    } else {
+        false
+    }
 }
 
 fn save_blob(saved: &Saved) -> Result<(), web_sys::wasm_bindgen::JsValue> {

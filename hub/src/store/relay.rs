@@ -94,7 +94,7 @@ pub(crate) struct OwedRow {
     pub(crate) settled_ms: Option<i64>,
 }
 
-/// Counts for `cataly discord status`.
+/// Durable queue and answer counts for one relay's status.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Counts {
     pub(crate) rooms: i64,
@@ -187,6 +187,13 @@ pub(crate) enum RelayWrite {
         room: String,
         reason: Option<String>,
     },
+    /// Releases only the hold shown to the owner, without retrying failed hand-offs.
+    ReleaseHold {
+        relay: String,
+        room: String,
+        reason: String,
+        position: i64,
+    },
     /// Releases, in every relay, the rooms earlier versions held for a hand-off in doubt; their
     /// messages stay queued. The rooms released come back.
     ReleaseDoubts,
@@ -276,6 +283,8 @@ pub(crate) enum RelayDone {
     Arrived(Arrived),
     /// The binding already recorded, when it differs from the one asked for.
     Bound(Option<(String, String)>),
+    /// Whether the guarded release found the exact current hold.
+    HoldReleased(bool),
     /// Rooms released, as relay and room.
     Released(Vec<(String, String)>),
 }
@@ -526,6 +535,7 @@ pub(super) fn write(
         RelayWrite::Finish { .. }
         | RelayWrite::Doubt { .. }
         | RelayWrite::Hold { .. }
+        | RelayWrite::ReleaseHold { .. }
         | RelayWrite::ReleaseDoubts
         | RelayWrite::Flag { .. } => write_queue(tx, change, now),
         RelayWrite::ReadMark { .. }
@@ -676,30 +686,25 @@ fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
                 params![relay, room, reason, now],
             )?;
             if reason.is_none() {
-                // A released room's failed hand-offs are given up: their messages count as
-                // handled. One in doubt stays queued for the relay, which tells the lead of it.
-                let doubtful: Vec<String> = {
-                    let mut stmt = tx.prepare(
-                        "SELECT message FROM handoffs WHERE relay = ?1 AND room = ?2 \
-                         AND state = 'failed'",
-                    )?;
-                    stmt.query_map(params![relay, room], |r| r.get(0))?
-                        .collect::<rusqlite::Result<_>>()?
-                };
-                for message in doubtful {
-                    write(
-                        tx,
-                        &RelayWrite::Finish {
-                            relay: relay.clone(),
-                            room: room.clone(),
-                            message,
-                            state: None,
-                        },
-                        now,
-                    )?;
-                }
+                give_up_failed_handoffs(tx, relay, room, now)?;
             }
             Ok(RelayDone::Done)
+        }
+        RelayWrite::ReleaseHold {
+            relay,
+            room,
+            reason,
+            position,
+        } => {
+            let released = tx.execute(
+                "UPDATE positions SET held = NULL, updated_ms = ?5 \
+                 WHERE relay = ?1 AND room = ?2 AND held = ?3 AND position = ?4",
+                params![relay, room, reason, position, now],
+            )? == 1;
+            if released {
+                give_up_failed_handoffs(tx, relay, room, now)?;
+            }
+            Ok(RelayDone::HoldReleased(released))
         }
         RelayWrite::ReleaseDoubts => release_doubts(tx, now),
         RelayWrite::Flag { relay, flag, on } => {
@@ -718,6 +723,36 @@ fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
         }
         _ => Ok(RelayDone::Done),
     }
+}
+
+/// Failed hand-offs are given up: their messages count as handled. An in-doubt hand-off stays
+/// queued for the relay, which tells the lead of it without sending the request again.
+fn give_up_failed_handoffs(
+    tx: &Transaction<'_>,
+    relay: &str,
+    room: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let failed: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT message FROM handoffs WHERE relay = ?1 AND room = ?2 AND state = 'failed'",
+        )?;
+        stmt.query_map(params![relay, room], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for message in failed {
+        write(
+            tx,
+            &RelayWrite::Finish {
+                relay: relay.into(),
+                room: room.into(),
+                message,
+                state: None,
+            },
+            now,
+        )?;
+    }
+    Ok(())
 }
 
 /// [`RelayWrite::ReleaseDoubts`]: a room held for a queued hand-off of it in doubt (the hold names
@@ -1742,10 +1777,27 @@ mod tests {
         let (store, _w, _dir) = open_temp("relay-release-failed");
         held_for(&store, "f", "failed", "message 12: refused").await;
         held_for(&store, "d", "in_doubt", "message 12: unsure").await;
-        for room in ["f", "d"] {
-            hold(&store, room, None).await;
-            assert_eq!(held(&store, room).await, None);
-        }
+        let release_failed = |position| RelayWrite::ReleaseHold {
+            relay: "discord".into(),
+            room: "f".into(),
+            reason: "message 12: refused".into(),
+            position,
+        };
+        assert_eq!(
+            store.relay(release_failed(10)).await.unwrap(),
+            RelayDone::HoldReleased(false)
+        );
+        assert!(
+            queued(&store).await.contains(&("f".into(), "12".into())),
+            "a stale request must not discard a failed hand-off"
+        );
+        assert_eq!(
+            store.relay(release_failed(11)).await.unwrap(),
+            RelayDone::HoldReleased(true)
+        );
+        hold(&store, "d", None).await;
+        assert_eq!(held(&store, "f").await, None);
+        assert_eq!(held(&store, "d").await, None);
         let queued = queued(&store).await;
         assert!(!queued.contains(&("f".into(), "12".into())), "{queued:?}");
         assert!(queued.contains(&("d".into(), "12".into())), "{queued:?}");

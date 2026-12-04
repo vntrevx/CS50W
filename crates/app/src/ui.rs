@@ -1,13 +1,19 @@
 //! Stable DOM nodes for the workspace; transport and transcript state stay in Rust.
 
 use crate::link::{Connection, LeadState, Workspace};
+use crate::ops::Draft;
 use std::cell::RefCell;
+use std::rc::Rc;
 use web_sys::wasm_bindgen::{JsCast, JsValue, UnwrapThrowExt};
-use web_sys::{
-    Document, Element, HtmlButtonElement, HtmlElement, HtmlInputElement, HtmlTextAreaElement,
-};
+use web_sys::{Document, Element, HtmlButtonElement, HtmlElement, HtmlInputElement};
 
+mod approvals;
+mod calls;
+mod composer;
 mod events;
+mod lanes;
+mod operations;
+mod recovery;
 
 pub(crate) struct View {
     rooms: HtmlElement,
@@ -21,15 +27,19 @@ pub(crate) struct View {
     connection: HtmlElement,
     reconnect: HtmlButtonElement,
     forget: HtmlButtonElement,
+    approvals: approvals::ApprovalsView,
+    recovery: recovery::Recovery,
+    lanes: lanes::LaneUi,
+    ops: operations::Operations,
+    calls: Rc<calls::CallUi>,
     empty: HtmlElement,
     pair: HtmlElement,
+    first_run: HtmlElement,
     token: HtmlInputElement,
     pair_button: HtmlButtonElement,
     footer: HtmlElement,
     footer_content: HtmlElement,
-    composer: HtmlElement,
-    draft: HtmlTextAreaElement,
-    send_button: HtmlButtonElement,
+    composer: Rc<composer::Composer>,
     help: HtmlElement,
     hint: HtmlElement,
     model: HtmlElement,
@@ -97,8 +107,14 @@ impl Status {
             ) => "연결되면 요청을 보낼 수 있어요.",
             (Connection::Connected, _, true) => "허브에 요청을 전송하고 있어요.",
             (Connection::Connected, LeadState::Unknown, false) => "Lead 상태를 확인하고 있어요.",
+            (Connection::Connected, LeadState::Stopped, false) => {
+                "설정된 Lead는 운영 화면에서 시작할 수 있어요. 설정 여부는 허브 컴퓨터에서 cataly doctor로 확인하세요."
+            }
+            (Connection::Connected, LeadState::Blocked, false) => {
+                "Lead가 권한 확인이나 입력을 기다리고 있어요. 권한 승인함이나 실행 중인 세션을 확인해 주세요."
+            }
             (Connection::Connected, LeadState::Unavailable, false) => {
-                "컴퓨터에서 cataly lead start를 실행해 주세요."
+                "Lead가 지금은 요청을 받을 수 없어요. 실행 중인 세션을 확인해 주세요."
             }
             (Connection::Connected, LeadState::Working, false) => {
                 "Lead가 작업 중입니다. 새 요청은 허브에서 대기할 수 있어요."
@@ -122,9 +138,6 @@ struct State {
     status: Option<Status>,
     model: Option<String>,
     notice: Option<String>,
-    pending_draft: Option<String>,
-    submitted: u64,
-    finished: u64,
     /// The room list and title last drawn: generation of the board's rooms and view.
     drawn: Option<(u64, u64)>,
     older: Option<bool>,
@@ -144,15 +157,19 @@ impl View {
             connection: node(document, "connection")?,
             reconnect: node(document, "reconnect")?,
             forget: node(document, "forget")?,
+            approvals: approvals::ApprovalsView::new(document)?,
+            recovery: recovery::Recovery::new(document)?,
+            lanes: lanes::LaneUi::new(document)?,
+            ops: operations::Operations::new(document)?,
+            calls: Rc::new(calls::CallUi::new(document)?),
             empty: node(document, "empty")?,
+            first_run: node(document, "first-run")?,
             pair: node(document, "pair")?,
             token: node(document, "token")?,
             pair_button: node(document, "pair-submit")?,
             footer: node(document, "footer")?,
             footer_content: node(document, "footer-content")?,
-            composer: node(document, "composer")?,
-            draft: node(document, "draft")?,
-            send_button: node(document, "send")?,
+            composer: Rc::new(composer::Composer::new(document)?),
             help: node(document, "send-help")?,
             hint: node(document, "hint")?,
             model: node(document, "model")?,
@@ -175,6 +192,11 @@ impl View {
     }
 
     pub(crate) fn render(&self, workspace: &Workspace) {
+        self.approvals.render(workspace);
+        self.recovery.render(workspace);
+        self.lanes.render(workspace);
+        self.ops.render(workspace);
+        self.calls.connection(workspace.paired, workspace.connection);
         let mut state = self.state.borrow_mut();
         let status = Status {
             connection: workspace.connection,
@@ -190,29 +212,14 @@ impl View {
         }) {
             self.render_connection(prev, status);
         }
-        let mut settled = false;
-        if state.finished != workspace.finished
-            && let Some(text) = state.pending_draft.take()
-        {
-            settled = true;
-            if state.submitted != workspace.submitted && text == self.draft.value() {
-                self.draft.set_value("");
-            }
-        }
-        state.submitted = workspace.submitted;
-        state.finished = workspace.finished;
-        if settled || prev.is_none_or(|prev| prev.can_send() != status.can_send()) {
-            let enabled = status.can_send() && state.pending_draft.is_none();
-            self.send_button
-                .set_disabled(!enabled || self.draft.value().trim().is_empty());
-        }
-        if prev.is_none_or(|prev| prev.sending != status.sending) {
-            let label = if status.sending {
-                "전송 중"
-            } else {
-                "보내기"
-            };
-            self.send_button.set_text_content(Some(label));
+        self.composer.render(
+            &workspace.board.room,
+            status.can_send(),
+            (workspace.submitted, workspace.finished),
+        );
+        if prev != Some(status) {
+            self.first_run.set_hidden(status.connection != Connection::Connected
+                || !matches!(status.lead, LeadState::Stopped | LeadState::Unavailable));
         }
         if prev.is_none_or(|prev| prev.hint() != status.hint()) {
             self.hint.set_text_content(Some(status.hint()));
@@ -267,11 +274,16 @@ impl View {
         }
     }
 
-    /// Puts the draft of a request a reload left unsettled back in the composer.
-    pub(crate) fn restore_draft(&self, text: &str) {
-        if self.draft.value().is_empty() {
-            self.draft.set_value(text);
-        }
+    pub(crate) fn approvals_visible(&self) -> bool {
+        self.approvals.visible()
+    }
+
+    pub(crate) fn restore_draft(&self, draft: &Draft) {
+        self.composer.restore(draft);
+    }
+
+    pub(crate) fn confirm_draft(&self, draft: &Draft) {
+        self.composer.confirm(draft);
     }
 
     /// One button per room the hub lists, plus the shown room when it has no post yet. The

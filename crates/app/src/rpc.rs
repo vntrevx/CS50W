@@ -2,14 +2,19 @@
 //! reads: the shown room's posts are read on connect, on every Lead change and on a timer that
 //! runs faster while a request of this room still waits for its receipt or reply.
 
+#[path = "rpc_approvals.rs"]
+mod approvals;
+#[path = "rpc_lanes.rs"]
+mod lanes;
 #[path = "rpc_send.rs"]
 mod send;
 
 use super::chat::{FollowItem, Read};
 use super::workspace::{SEND_UNCERTAIN, Submission};
 use super::{Act, Cmd, End, LeadState, Link, ended};
+use crate::approvals::Request as ApprovalRequest;
 use crate::board::{Effects, Poll};
-use crate::ops::{self, Call, Choice};
+use crate::ops::{self, Call, Page};
 use crate::socket::WebSocket;
 use futures_util::{FutureExt, SinkExt, StreamExt, select_biased};
 use gloo_net::websocket::{Message, WebSocketError};
@@ -44,23 +49,43 @@ pub(super) async fn run(socket: WebSocket, link: &mut Link<'_>) -> End {
         read: None,
         send: None,
         call: None,
+        approval: None,
+        lane: None,
         queue: VecDeque::new(),
         poll_timer: TimeoutFuture::new(POLL_MS),
     };
     // The newest page of the shown room, then the room list, before any Lead stream item.
     session.queue_poll(link, Poll::Posts);
     session.queue_poll(link, Poll::Rooms);
+    session.queue_question_refresh(link);
     if let Err(end) = session.subscribe(EVENTS_FOLLOW).await {
         return end;
     }
     let end = session.drive(link).await;
     if session.send.is_some() {
         link.finish_send(Some(SEND_UNCERTAIN.into()));
+        link.reconcile_posts();
+    }
+    for call in &session.queue {
+        if let Call::Answer { post, .. } = call {
+            link.workspace.messages.question_working(post.id, false);
+        }
+    }
+    if let Some(flight) = &session.call
+        && matches!(flight.value, Call::Answer { .. })
+    {
+        link.workspace.board.expire(&flight.value);
+        link.workspace.update_notice();
     }
     // A preview is only current on its own stream; a later stream resends or settles it.
     link.history.end_preview(&mut link.workspace);
     // Reads restart on the next socket; shown posts stay and are merged by their IDs.
     link.workspace.board.disconnect();
+    link.workspace.approvals.disconnect();
+    if let Some(flight) = &session.lane && flight.value.writes() {
+        let _ = link.workspace.lanes.expire(&flight.value);
+    }
+    link.workspace.lanes.disconnect();
     link.render();
     end
 }
@@ -89,6 +114,9 @@ struct Session {
     send: Option<Flight<Submission>>,
     /// The room call in flight; one at a time keeps page order and cursors simple.
     call: Option<Flight<Call>>,
+    /// Owner approvals have their own slot and never hold up a chat call.
+    approval: Option<Flight<ApprovalRequest>>,
+    lane: Option<Flight<crate::lane_board::LaneRequest>>,
     queue: VecDeque<Call>,
     poll_timer: TimeoutFuture,
 }
@@ -100,25 +128,34 @@ enum Next {
     ReadTimeout,
     SendTimeout,
     CallTimeout,
+    ApprovalTimeout,
+    LaneTimeout,
     Poll,
 }
 
 impl Session {
     async fn drive(&mut self, link: &mut Link<'_>) -> End {
+        if let Err(end) = self.refresh_approvals(link, true).await {
+            return end;
+        }
+        if let Err(end) = self.refresh_lanes(link).await { return end; }
+        self.refresh_ops(link, true);
         let mut failed_read = None;
         loop {
             let next = select_biased! {
                 () = flight_timeout(&mut self.read).fuse() => Next::ReadTimeout,
                 () = flight_timeout(&mut self.send).fuse() => Next::SendTimeout,
                 () = flight_timeout(&mut self.call).fuse() => Next::CallTimeout,
+                () = flight_timeout(&mut self.approval).fuse() => Next::ApprovalTimeout,
+                () = flight_timeout(&mut self.lane).fuse() => Next::LaneTimeout,
                 cmd = link.commands.next().fuse() => Next::Command(cmd),
                 message = self.socket.next().fuse() => Next::Incoming(message),
                 () = timeout(self.watch_timer.as_mut()).fuse() => Next::WatchTimeout,
                 () = (&mut self.poll_timer).fuse() => Next::Poll,
             };
             let result = match next {
-                Next::Command(Some(Cmd::Send(text))) => {
-                    let sent = self.send(link, text).await;
+                Next::Command(Some(Cmd::Send(message))) => {
+                    let sent = self.send(link, message).await;
                     // Poll this room quickly until its receipt and reply posts are read.
                     self.rearm(link);
                     sent
@@ -127,18 +164,46 @@ impl Session {
                     return End::Command(cmd);
                 }
                 Next::Command(Some(Cmd::Room(room))) => {
-                    if link.select_room(&room) {
-                        // Replies for the previous room are dropped by their room on arrival.
-                        self.queue.retain(|call| !matches!(call, Call::Posts { room: Some(_), .. }));
-                        self.queue_poll(link, Poll::Posts);
-                        self.queue_poll(link, Poll::Rooms);
-                        self.rearm(link);
+                    self.select_room(link, &room);
+                    Ok(())
+                }
+                Next::Command(Some(Cmd::Act(Act::Source(target)))) => {
+                    self.select_room(link, &target.room);
+                    self.queue.retain(|call| !matches!(call, Call::Posts { page: Page::Locate(_), .. }));
+                    let workspace = &mut link.workspace;
+                    if let Some(call) = workspace.board.locate(&workspace.messages, target) {
+                        self.queue.push_front(call);
                     }
+                    workspace.update_notice();
+                    link.render();
                     Ok(())
                 }
                 Next::Command(Some(Cmd::Act(act))) => {
                     self.act(link, act);
                     Ok(())
+                }
+                Next::Command(Some(Cmd::Lane(intent))) => self.lane_intent(link, intent).await,
+                Next::Command(Some(Cmd::RefreshOps)) => {
+                    // A result from the previous pane is not the status of this one.
+                    link.workspace.board.clear_notice();
+                    link.workspace.update_notice();
+                    self.refresh_ops(link, true);
+                    link.render();
+                    Ok(())
+                }
+                Next::Command(Some(Cmd::Ops(call))) => {
+                    self.ops_action(link, call);
+                    Ok(())
+                }
+                Next::Command(Some(Cmd::RefreshApprovals)) => {
+                    self.refresh_approvals(link, true).await
+                }
+                Next::Command(Some(Cmd::DecideApproval { ticket, decision })) => {
+                    self.decide_approval(link, ApprovalRequest::Decide { ticket, decision })
+                        .await
+                }
+                Next::Command(Some(Cmd::RespondForm { ticket, answer })) => {
+                    self.decide_approval(link, ApprovalRequest::RespondForm { ticket, answer }).await
                 }
                 Next::Command(Some(Cmd::Pair(_))) => continue,
                 Next::Command(None) => return End::Quit,
@@ -150,17 +215,26 @@ impl Session {
                 Next::Incoming(None) => return End::Closed("게이트 연결이 끊어졌어요.".into()),
                 Next::CallTimeout => {
                     if let Some(flight) = self.call.take() {
-                        link.workspace.board.expire(&flight.value);
+                        if let Some(refresh) = link.workspace.board.expire(&flight.value) {
+                            self.queue_call(refresh);
+                        }
                         link.workspace.update_notice();
                         link.render();
                     }
                     Ok(())
                 }
+                Next::ApprovalTimeout => self.approval_timeout(link).await,
+                Next::LaneTimeout => self.lane_timeout(link).await,
                 Next::Poll => {
                     self.queue_poll(link, Poll::Posts);
                     self.queue_poll(link, Poll::Rooms);
+                    self.queue_question_refresh(link);
+                    self.refresh_ops(link, false);
                     self.rearm(link);
-                    Ok(())
+                    match self.refresh_approvals(link, false).await {
+                        Ok(()) => self.refresh_lanes(link).await,
+                        Err(end) => Err(end),
+                    }
                 }
                 Next::ReadTimeout | Next::WatchTimeout => {
                     let why = if matches!(next, Next::WatchTimeout) {
@@ -200,6 +274,22 @@ impl Session {
         }
     }
 
+    fn select_room(&mut self, link: &mut Link<'_>, room: &str) {
+        if link.select_room(room) {
+            self.queue.retain(|call| link.workspace.board.current_post_call(call));
+            self.queue_poll(link, Poll::Posts);
+            self.queue_poll(link, Poll::Rooms);
+            self.rearm(link);
+        }
+    }
+
+    fn queue_question_refresh(&mut self, link: &mut Link<'_>) {
+        let workspace = &mut link.workspace;
+        if let Some(call) = workspace.board.refresh_question(&workspace.messages) {
+            self.queue_call(call);
+        }
+    }
+
     /// Restarts the room timer; it runs fast while this room waits for a receipt or reply.
     fn rearm(&mut self, link: &Link<'_>) {
         let waiting = self.send.is_some()
@@ -207,9 +297,29 @@ impl Session {
             || link
                 .workspace
                 .pending
-                .as_ref()
-                .is_some_and(|p| p.room == link.workspace.board.room);
+                .iter()
+                .any(|p| p.room == link.workspace.board.room);
         self.poll_timer = TimeoutFuture::new(if waiting { POLL_FAST_MS } else { POLL_MS });
+    }
+
+    fn refresh_ops(&mut self, link: &Link<'_>, explicit: bool) {
+        for call in link.view.ops_reads(explicit, &link.workspace.board) { self.queue_call(call); }
+    }
+
+    fn ops_action(&mut self, link: &mut Link<'_>, call: Call) {
+        let reason = if !link.view.ops_visible() {
+            Some("운영 화면이 닫혀 요청을 보내지 않았어요.")
+        } else if link.workspace.board.is_working(&call) || self.queue.len() >= QUEUE_MAX {
+            Some("운영 요청이 대기 중이에요. 결과를 확인하고 다시 시도하세요.")
+        } else { None };
+        if let Some(reason) = reason {
+            link.workspace.board.model_result(&call, Err(reason.into()));
+            link.workspace.board.set_notice(true, reason.into());
+            link.workspace.update_notice();
+            link.render();
+            return;
+        }
+        self.queue_call(call);
     }
 
     /// Queues `poll`'s read unless the same read is queued or in flight.
@@ -226,7 +336,11 @@ impl Session {
             .map(|flight| &flight.value)
             .into_iter()
             .chain(&self.queue)
-            .any(|other| other.same_read(&call));
+            .any(|other| {
+                other.same_read(&call)
+                    || (call.mutates() && other.mutates()
+                        && other.target() == call.target())
+            });
         if repeated || (!call.mutates() && self.queue.len() >= QUEUE_MAX) {
             return;
         }
@@ -239,15 +353,35 @@ impl Session {
             let Some(call) = self.queue.pop_front() else {
                 return Ok(());
             };
-            // A read of a room no longer shown is not worth sending.
-            if let Call::Posts { room: Some(room), .. } = &call
-                && *room != link.workspace.board.room
-            {
+            if !link.workspace.board.current_post_call(&call) {
                 continue;
+            }
+            if !link.workspace.matches_model_target(&call) {
+                let why = "선택한 모델 세션이 바뀌어 요청을 보내지 않았어요. 모델 목록을 다시 읽어 주세요.";
+                link.workspace.board.model_result(&call, Err(why.into()));
+                link.workspace.board.set_notice(true, why.into());
+                link.workspace.update_notice();
+                link.render();
+                continue;
+            }
+            if let Call::Answer { post, question, .. } = &call {
+                let workspace = &mut link.workspace;
+                if !workspace.messages.has_open_question(post, question) {
+                    workspace.messages.question_working(post.id, false);
+                    workspace.board.set_notice(true, "이 질문은 더 이상 답변을 받지 않아요.".into());
+                    workspace.update_notice();
+                    link.render();
+                    continue;
+                }
+                workspace.messages.question_working(post.id, true);
             }
             let (method, params) = match call.checked() {
                 Ok(request) => request,
                 Err(why) => {
+                    if let Call::Answer { post, .. } = &call {
+                        link.workspace.messages.question_working(post.id, false);
+                    }
+                    link.workspace.board.model_result(&call, Err(why.clone()));
                     link.workspace
                         .board
                         .set_notice(true, format!("{}: {why}", call.label()));
@@ -275,16 +409,38 @@ impl Session {
         let board = &mut link.workspace.board;
         let call = match act {
             Act::Older => board.older_call(),
+            Act::RecoveryRefresh => {
+                self.queue_call(Call::Rooms);
+                Some(Call::LeadInbox)
+            }
+            Act::ReleaseRoom { room, position, reason } => {
+                (board.room == room && board.room_entry(&room).is_some_and(|r|
+                    r.held.as_ref() == Some(&reason) && r.hold_position == Some(position)
+                )).then_some(Call::Release { room, position, reason })
+            }
+            Act::SettleReceipt { inbox_id, delivery_id, confirm } => {
+                board.inbox.as_deref().is_some_and(|rows| rows.iter().any(|r|
+                    r.inbox_id == inbox_id && r.delivery_id.as_ref() == Some(&delivery_id) && r.state == "in_doubt"
+                )).then_some(Call::LeadSettle { inbox_id, delivery_id, confirm })
+            }
             Act::File { post, index } => board.start_download(post, index),
-            Act::Option { question, option } => ops::request_id().map(|request_id| Call::Answer {
-                question,
-                choice: Choice::Option(option),
-                request_id,
-            }),
+            Act::Answer { post, question, choice } => {
+                if board.room != post.room || !link.workspace.messages.open_question(&post, &question) {
+                    return;
+                }
+                ops::request_id().map(|request_id| Call::Answer { post, question, choice, request_id })
+            }
+            Act::Source(_) => return,
         };
         if let Some(call) = call
             && !board.is_working(&call)
         {
+            if let Call::Answer { post, .. } = &call {
+                if self.queue.iter().any(|queued| queued.target() == call.target()) {
+                    return;
+                }
+                link.workspace.messages.question_working(post.id, true);
+            }
             self.queue_call(call);
         }
         link.workspace.update_notice();
@@ -311,9 +467,12 @@ impl Session {
         if let Some(saved) = save {
             link.save_file(&saved);
         }
-        if matches!(call, Call::Posts { room: Some(_), .. }) {
-            link.workspace.messages.scroll_after_update();
-            self.rearm(link);
+        if let Call::Posts { page, .. } = call {
+            if matches!(page, Page::Newest | Page::After(_)) {
+                link.workspace.messages.scroll_after_update();
+                self.rearm(link);
+            }
+            link.reconcile_posts();
         }
         link.render();
     }
@@ -343,6 +502,12 @@ impl Session {
         if id == WATCH_ID {
             return self.receive_watch(link, reply).await;
         }
+        if let Some(flight) = self.approval.take_if(|request| request.id == id) {
+            return self.receive_approval(link, flight.value, reply).await;
+        }
+        if let Some(flight) = self.lane.take_if(|request| request.id == id) {
+            return self.receive_lane(link, flight.value, reply).await;
+        }
         let reply = match reply {
             Reply::Ok(value) => Reply::Ok(value),
             Reply::Err(error) => Reply::Err(error),
@@ -359,7 +524,7 @@ impl Session {
         };
         if let Some(request) = self.send.take_if(|request| request.id == id) {
             link.workspace.accept_send_reply(&request.value, reply);
-            super::save_pending(link.workspace.pending.as_ref());
+            super::save_pending(&link.workspace.pending);
             // The stored post and the reply are read from the room now and then quickly.
             self.queue_poll(link, Poll::Posts);
             self.rearm(link);
@@ -385,6 +550,7 @@ impl Session {
                         self.retry_read = true;
                         if was_status {
                             view.lead = LeadState::Unknown;
+                            view.lead_session = None;
                             view.model = None;
                         }
                         view.read_notice = Some(format!("Lead 정보를 읽을 수 없어요: {error}"));

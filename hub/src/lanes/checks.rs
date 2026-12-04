@@ -45,6 +45,10 @@ pub(crate) enum Signal {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         value: Option<Value>,
     },
+    /// An output under the lane directory, checked without reading its contents.
+    WorkspaceFile {
+        path: String,
+    },
     Web {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,7 +63,7 @@ pub(crate) enum Signal {
 }
 
 /// One signal's result (EVR req. 56).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Outcome {
     pub(crate) signal: String,
     pub(crate) pass: bool,
@@ -85,6 +89,7 @@ impl Signal {
             Self::IssueClosed { repo, number } => format!("issue_closed {repo}#{number}"),
             Self::Command { argv, .. } => format!("command {}", argv.first().map_or("", |a| a)),
             Self::File { path, .. } => format!("file {path}"),
+            Self::WorkspaceFile { path } => format!("workspace_file {path}"),
             Self::Web { url, .. } => format!("web {url}"),
             Self::PrPolicy { repo, number } => format!("pr_policy {repo}#{number}"),
         }
@@ -118,6 +123,8 @@ impl Signal {
                     None
                 }
             }
+            Self::WorkspaceFile { path } => (!super::web_workspace::valid_file(path))
+                .then(|| "expected a relative workspace file path".into()),
             Self::Web { url, pattern, .. } => split_url(url).err().or_else(|| {
                 pattern
                     .as_deref()
@@ -303,7 +310,9 @@ impl Site<'_> {
     /// Where `signal` runs.
     fn of(&self, signal: &Signal) -> &str {
         match signal {
-            Signal::Command { .. } | Signal::File { .. } => self.place.name(),
+            Signal::Command { .. } | Signal::File { .. } | Signal::WorkspaceFile { .. } => {
+                self.place.name()
+            }
             _ => Place::Local.name(),
         }
     }
@@ -387,6 +396,13 @@ async fn check(
                     .map_err(|e| format!("not readable: {e}"))?,
             };
             file(&bytes, sha256.as_deref(), key.as_deref(), value.as_ref())
+        }
+        Signal::WorkspaceFile { path } => {
+            if super::web_workspace::file_exists(site.place, cwd, path).await? {
+                Ok("present".into())
+            } else {
+                Err("workspace output is missing".into())
+            }
         }
         Signal::Web {
             url,

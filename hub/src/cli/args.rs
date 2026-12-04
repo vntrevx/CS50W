@@ -15,7 +15,7 @@ pub(crate) struct Spec {
     pub(crate) summary: &'static str,
 }
 
-pub(crate) const COMMANDS: [Spec; 58] = [
+pub(crate) const COMMANDS: [Spec; 59] = [
     Spec {
         path: &["slot"],
         args: &["name"],
@@ -116,6 +116,13 @@ pub(crate) const COMMANDS: [Spec; 58] = [
         flags: &["--json"],
         values: &[],
         summary: "version, commit, target, minimum OMP and bridge protocol; needs no config",
+    },
+    Spec {
+        path: &["doctor"],
+        args: &[],
+        flags: &["--json"],
+        values: &[],
+        summary: "check the local web bundle, configuration, version and OMP extension without starting or changing anything",
     },
     Spec {
         path: &["extension"],

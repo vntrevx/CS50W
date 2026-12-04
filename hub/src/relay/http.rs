@@ -61,12 +61,6 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
-    /// Discord REST: 10 s per call, 4 attempts within 60 s (DISC-OUT req. 4, 7, 8).
-    pub(crate) const RELAY: Self = Self {
-        attempt: Duration::from_secs(10),
-        attempts: 4,
-        budget: Duration::from_secs(60),
-    };
     /// Telegram and Slack: 15 s per call, reads 5 attempts waiting 1 s doubling (MSG req. 9-10).
     pub(crate) const CHAT: Self = Self {
         attempt: Duration::from_secs(15),
@@ -81,12 +75,6 @@ impl Policy {
             budget: Duration::ZERO,
         }
     }
-    /// Discord messages with files (EVR req. 66): 60 s per attempt, 2 attempts within 90 s.
-    pub(crate) const UPLOAD: Self = Self {
-        attempt: Duration::from_secs(60),
-        attempts: 2,
-        budget: Duration::from_secs(90),
-    };
     /// File transfers: 60 s, one attempt (MSG req. 9).
     pub(crate) const TRANSFER: Self = Self {
         attempt: Duration::from_secs(60),
@@ -675,15 +663,15 @@ pub(crate) mod tests {
 
     #[test]
     fn base_urls_are_checked() {
-        assert!(Base::parse("https://discord.com/api/v10").is_ok());
+        assert!(Base::parse("https://relay.example/api/v10").is_ok());
         assert!(Base::parse("http://127.0.0.1:9/x").unwrap().is_loopback());
         assert!(Base::parse("http://[::1]:9").is_ok());
         assert!(Base::parse("http://localhost:9").is_ok());
         for bad in [
             "http://example.com/api",
-            "https://u:p@discord.com",
-            "https://discord.com/?q=1",
-            "https://discord.com/#f",
+            "https://u:p@relay.example",
+            "https://relay.example/?q=1",
+            "https://relay.example/#f",
             "ftp://x",
             "https://:80",
         ] {

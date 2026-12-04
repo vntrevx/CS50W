@@ -1,0 +1,171 @@
+name: Cataly Web CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    name: Web / ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            arch: X64
+            bindgen_target: x86_64-unknown-linux-musl
+            dx_sha256: 4363e4ed2a3f1eb7f4d38d2d59aed59ce43271c44c16b425e92c89a64761fbe7
+            bindgen_sha256: 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f
+            binaryen_target: x86_64-linux
+            binaryen_sha256: c8ebe5d00c978601086bcad33b2c80fcfe33d6a8b87b754ba4ea86a9a16cc316
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: ARM64
+            bindgen_target: aarch64-unknown-linux-gnu
+            dx_sha256: 8f1a17d3218700ffbe15e6540d936a178b2556fc801121a31082e3ba4ab9ef55
+            bindgen_sha256: cc8dd8e90aa9111758168d30c63a14b7f0276997d9d60d3e160a1fb5e7d3b919
+            binaryen_target: aarch64-linux
+            binaryen_sha256: 1589778bcedde5ba5ed6b7107f902c4ec6bc4c94147daa79157d778ca08300a2
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: X64
+            bindgen_target: x86_64-apple-darwin
+            dx_sha256: e3edbba285fa23a834aa7ceb558c9d8088cb3fbdcb48fb8c619532ed4d91cab7
+            bindgen_sha256: eb209c115b7cb95832423c1aa3f4d06d6c53f63ef74fc4b6fb79ef0b2eea5f10
+            binaryen_target: x86_64-macos
+            binaryen_sha256: c814a6aa734f652867de080cf092830de476f2ee2714b3998b14dea7859f3bd7
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: ARM64
+            bindgen_target: aarch64-apple-darwin
+            dx_sha256: 342c92bc33dca60dadd725ed5e249923f049ae2e1e50b7477f4968d56695b425
+            bindgen_sha256: b90ddb9357f584b1af897d58ad77e4cce2b48fc17e2a967bc249a87f72809444
+            binaryen_target: arm64-macos
+            binaryen_sha256: 5b53afbf6b71b3f41e5c896855b41f9f0bcda8d3666e8703d8bd1f65a9b4f767
+    env:
+      CARGO_INCREMENTAL: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Verify native build prerequisites
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          [[ "$RUNNER_ARCH" == "$EXPECTED_ARCH" ]]
+          # rustup resolves the pinned channel and components from rust-toolchain.toml.
+          rustup show
+          rustup target add wasm32-unknown-unknown
+          rustc -vV | tee "$RUNNER_TEMP/rustc-version"
+          grep -Fx "host: $EXPECTED_TARGET" "$RUNNER_TEMP/rustc-version"
+          cc --version
+          cmake --version
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # The system openssl is LibreSSL, not the installer's OpenSSL 3.
+            openssl_bin="$(brew --prefix openssl@3)/bin"
+            if [[ ! -x "$openssl_bin/openssl" ]]; then
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install openssl@3
+            fi
+            export PATH="$openssl_bin:$PATH"
+            echo "$openssl_bin" >> "$GITHUB_PATH"
+          fi
+          [[ "$(openssl version)" == "OpenSSL 3."* ]]
+
+      - name: Install checksum-pinned web build tools
+        env:
+          DX_VERSION: 0.7.10
+          DX_TARGET: ${{ matrix.target }}
+          DX_SHA256: ${{ matrix.dx_sha256 }}
+          # Must match the version locked for the browser crate in Cargo.lock.
+          BINDGEN_VERSION: 0.2.130
+          BINDGEN_TARGET: ${{ matrix.bindgen_target }}
+          BINDGEN_SHA256: ${{ matrix.bindgen_sha256 }}
+          # DX 0.7.10 downloads wasm-opt from this release on the supported hosts.
+          BINARYEN_VERSION: "127"
+          BINARYEN_TARGET: ${{ matrix.binaryen_target }}
+          BINARYEN_SHA256: ${{ matrix.binaryen_sha256 }}
+        run: |
+          tools="$RUNNER_TEMP/cataly-tools"
+          mkdir -p "$tools"
+          download() {
+            local url=$1 digest=$2 archive=$3
+            curl -q --proto '=https' --proto-redir '=https' --fail --silent --show-error \
+              --location --retry 3 --max-time 120 --output "$archive" "$url"
+            printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 --check
+          }
+          download "https://github.com/DioxusLabs/dioxus/releases/download/v$DX_VERSION/dx-$DX_TARGET.tar.gz" \
+            "$DX_SHA256" "$tools/dx.tar.gz"
+          tar -xzf "$tools/dx.tar.gz" -C "$tools" dx
+          bindgen="wasm-bindgen-$BINDGEN_VERSION-$BINDGEN_TARGET"
+          download "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$BINDGEN_VERSION/$bindgen.tar.gz" \
+            "$BINDGEN_SHA256" "$tools/bindgen.tar.gz"
+          tar -xzf "$tools/bindgen.tar.gz" -C "$tools" --strip-components 1 "$bindgen/wasm-bindgen"
+          binaryen="binaryen-version_$BINARYEN_VERSION"
+          download "https://github.com/WebAssembly/binaryen/releases/download/version_$BINARYEN_VERSION/$binaryen-$BINARYEN_TARGET.tar.gz" \
+            "$BINARYEN_SHA256" "$tools/binaryen.tar.gz"
+          tar -xzf "$tools/binaryen.tar.gz" -C "$tools" "$binaryen/bin/wasm-opt" "$binaryen/lib"
+          rm "$tools"/{dx,bindgen,binaryen}.tar.gz
+          "$tools/dx" --version
+          [[ $("$tools/wasm-bindgen" --version) == "wasm-bindgen $BINDGEN_VERSION" ]]
+          "$tools/$binaryen/bin/wasm-opt" --version
+          echo "$tools/$binaryen/bin" >> "$GITHUB_PATH"
+          echo "$tools" >> "$GITHUB_PATH"
+
+      - name: Build the native executable and workspace WebAssembly bundle
+        env:
+          # Use the pinned tools above rather than DX's automatic downloads.
+          NO_DOWNLOADS: "1"
+        run: |
+          env -u CATALY_RELEASE_KEY -u RELEASE_KEY -u CATALY_COMMIT \
+            scripts/build-web-release "$RUNNER_TEMP/cataly-web-bundle"
+
+      - name: Smoke the actual bundle with disposable configuration
+        run: bash scripts/ci-smoke-web-bundle "$RUNNER_TEMP/cataly-web-bundle"
+
+      - name: Run browser, gate, and wire contracts
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          cargo test --locked -p app --bin app
+          cargo test --locked -p gate --lib serve::tests
+          cargo test --locked -p proto --lib web
+
+      - name: Run fixture-only hub web contracts
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          cargo test --locked --manifest-path hub/Cargo.toml --features voice --lib 'web::'
+          cargo test --locked --manifest-path hub/Cargo.toml --features voice \
+            --test web_approvals --test web_lane_open --test web_lane_controls --test ops --test voice_hub
+          cargo test --locked --manifest-path hub/Cargo.toml --test lanes question_
+          cargo test --locked --manifest-path hub/Cargo.toml --test watch answers::
+
+      - name: Verify offline installation, migration, and rollback
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          cargo test --locked --manifest-path hub/Cargo.toml --test install -- \
+            bootstrap_refuses_unsigned_foreign_and_tampered_assets_before_invoking_the_candidate \
+            update_rollback_and_repair
+          cargo test --locked --manifest-path hub/Cargo.toml --test setup \
+            config_migrate_previews_then_applies_with_the_digest_and_keeps_the_original
+
+      - name: Verify the offline publishing fixture (Linux x64 ELF)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          cargo test --locked --manifest-path hub/Cargo.toml --test publish \
+            a_release_is_signed_under_the_forks_names_and_its_package_installs_offline

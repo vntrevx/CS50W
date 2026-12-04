@@ -54,6 +54,8 @@ fn new_run(rec: &mut Record, now: i64, run_id: String) {
     rec.run_id = run_id;
     rec.claim = None;
     rec.objection.clear();
+    rec.web_checks.clear();
+    rec.web_output.clear();
     rec.receipt.clear();
     rec.intent = None;
     rec.outcome = None;

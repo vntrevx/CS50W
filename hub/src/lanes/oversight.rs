@@ -476,6 +476,9 @@ impl<R: Runtime> Lanes<R> {
     async fn oversee(self: &Arc<Self>, rec: &Record, o: &Oversight) -> Option<i64> {
         let now = now_ms();
         if rec.state == State::Claimed {
+            if super::web_actions::owner_review(rec) {
+                return None;
+            }
             let at = rec.claim.as_ref()?.close_at_ms;
             if now >= at {
                 self.settle(&rec.key).await;

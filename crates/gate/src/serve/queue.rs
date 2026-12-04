@@ -40,16 +40,6 @@ impl Queue {
         self.lines.send(Queued { line, room }).await.is_ok()
     }
 
-    /// Passes the embedded follow's lines, received on its own one-line channel, into this
-    /// queue until either side ends.
-    pub(super) async fn forward(self, mut lines: mpsc::Receiver<String>) {
-        while let Some(line) = lines.recv().await {
-            if !self.send(line).await {
-                return;
-            }
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn capacity(&self) -> usize {
         self.lines.capacity()

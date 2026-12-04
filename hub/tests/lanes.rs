@@ -1,6 +1,5 @@
-//! Milestone 3a acceptance checks 1-10 through the real hub with the fake OMP (`tests/support/
-//! fake-omp`, rpc-ui mode with turns and goals) and the fake Discord. A test speaks for a lane's
-//! bridge over the hub socket with the launch token the fake OMP recorded.
+//! Lane contracts through the real hub, web inbox, and disposable fake OMP sessions.
+//! A test speaks for a lane's bridge over the hub socket with the launch token OMP recorded.
 
 #![allow(
     clippy::unwrap_used,
@@ -29,12 +28,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::TestHub;
-use support::discord::FakeDiscord;
+use support::web::{HOME, Web, thread_of};
 
 const WAIT: Duration = Duration::from_secs(30);
-const OWNER: &str = "400000000000000001";
-const CH: &str = "600000000000000001";
-const THREAD: &str = "600000000000000009";
 /// The Korean stall alert's words (the owner's default language).
 const STALL: &str = "보고도 작업 변화도 없습니다";
 /// The Korean stuck alert's words.
@@ -58,13 +54,18 @@ fn lane_hub(extra: &str) -> (TestHub, PathBuf) {
     (hub, work)
 }
 
-fn owner_room(hub: &TestHub) -> FakeDiscord {
-    let fake = FakeDiscord::start();
-    fake.channel(CH, 0, None);
-    let token = hub.private_file("owner-token", "fake-token");
-    let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
-    fake
+/// Opens a lane with its own real web thread and returns the room name.
+fn open_in_web_thread(hub: &TestHub, key: &str, work: &Path) -> String {
+    let web = Web::new(hub);
+    let source = web.send(HOME, &format!("Start lane {key}"));
+    let room = thread_of(source.id);
+    open(
+        hub,
+        key,
+        &json!({ "thread_from": source.message, "cwd": work }),
+    );
+    assert_eq!(record(hub, key)["thread"], format!("web:{room}"));
+    room
 }
 
 fn data(hub: &TestHub) -> PathBuf {
@@ -134,37 +135,16 @@ fn alert_detail(hub: &TestHub, words: &str) -> Option<String> {
         .ok()
 }
 
-/// Discord hand-offs to `target` in the hub's store.
-fn handed_to(hub: &TestHub, target: &str) -> i64 {
-    let db = rusqlite::Connection::open_with_flags(
-        hub.state().join("cataly.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    db.query_row(
-        "SELECT COUNT(*) FROM handoffs WHERE relay = 'discord' AND target = ?1",
-        [target],
-        |r| r.get(0),
-    )
-    .unwrap()
-}
-
-/// Whether the hub recorded the Discord message as handed to its target (confirmed in the session
-/// file), which can be a moment after the session file shows it.
-fn handed(hub: &TestHub, message: u64) -> bool {
-    let db = rusqlite::Connection::open_with_flags(
-        hub.state().join("cataly.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    db.query_row(
-        "SELECT COUNT(*) FROM handoffs WHERE relay = 'discord' AND message = ?1 \
-         AND state IN ('handed', 'delivered')",
-        [message.to_string()],
-        |r| r.get::<_, i64>(0),
-    )
-    .unwrap()
-        > 0
+/// Which inbox a persisted web post reached, once confirmed in the session.
+fn web_target(hub: &TestHub, room: &str, post: i64) -> Option<String> {
+    recovery::db(hub)
+        .query_row(
+            "SELECT target FROM handoffs WHERE relay = 'web' AND room = ?1 AND message = ?2 \
+             AND state IN ('handed', 'delivered')",
+            rusqlite::params![room, post.to_string()],
+            |row| row.get(0),
+        )
+        .ok()
 }
 
 fn goal(hub: &TestHub, session: &Value) -> String {
@@ -589,7 +569,6 @@ fn steer_request_id_crash_keeps_the_fence_after_restart() {
 #[test]
 fn model_mismatch_holds_the_start() {
     let (mut hub, _) = lane_hub("");
-    let owner = owner_room(&hub);
     hub.fixture("omp", "model", Some("fake/other"));
     start(&mut hub);
     let out = open(&hub, "m-1", &json!({}));
@@ -617,14 +596,10 @@ fn model_mismatch_holds_the_start() {
             .unwrap()
             .contains("시작을 보류했습니다")
     );
-    owner.wait(WAIT, |fake| {
-        fake.bot_messages(CH)
-            .iter()
-            .any(|message| {
-                let text = message["content"].as_str().unwrap();
-                text.contains("m-1") && text.contains("시작을 보류했습니다")
-            })
-            .then_some(())
+    Web::new(&hub).wait_post(HOME, WAIT, |p| {
+        p["text"].as_str().is_some_and(|text| {
+            text.contains("m-1") && text.contains("시작을 보류했습니다")
+        })
     });
     hub.stop();
 }
@@ -671,15 +646,12 @@ fn a_long_dialog_answer_is_not_refused_for_its_size() {
 
 /// With `[lanes] owner_alerts = false` a lane alert that needs no action now (a refused goal) is
 /// recorded for the lead but routed to no destination, while an urgent one (a held start) still
-/// posts to the owner's home room, so a held lane never waits on a lead that is not running. An
-/// event's deliveries are written in the same transaction as the event, so the counts are final
-/// once both events show.
+/// posts to the owner's web home room, so a held lane never waits on a lead that is not running.
 #[test]
 fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
     let (mut hub, _) = lane_hub("");
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&config.replace("[lanes]\n", "[lanes]\nowner_alerts = false\n"));
-    let _owner = owner_room(&hub);
     hub.fixture("omp", "goal-refuse", Some(""));
     start(&mut hub);
     assert_eq!(open(&hub, "g-1", &json!({}))["outcome"], "started");
@@ -689,25 +661,16 @@ fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
         open(&hub, "m-1", &json!({}))["outcome"],
         "start held: model"
     );
-    hub.until(WAIT, || {
-        (events_of(&hub, "lane.alert").len() >= 2).then_some(())
+    let web = Web::new(&hub);
+    web.wait_post(HOME, WAIT, |p| {
+        p["text"].as_str().is_some_and(|text| text.contains("m-1") && text.contains("시작을 보류"))
     });
-    let routed = |what: &str| -> i64 {
-        recovery::db(&hub)
-            .query_row(
-                "SELECT COUNT(*) FROM event_deliveries d JOIN events e ON e.id = d.event_id \
-                 WHERE e.kind = 'lane.alert' AND e.text LIKE ?1",
-                [format!("%{what}%")],
-                |row| row.get(0),
-            )
-            .unwrap()
-    };
-    assert_eq!(routed("목표 없이"), 0, "a non-urgent alert was routed");
-    assert_eq!(
-        routed("시작을 보류"),
-        1,
-        "a held start missed the home room"
-    );
+    assert!(events_of(&hub, "lane.alert").iter().any(|event| {
+        event["text"].as_str().is_some_and(|text| text.contains("g-1") && text.contains("목표 없이"))
+    }), "the non-urgent alert was not recorded for the lead");
+    assert!(!web.posts(Some(HOME)).iter().any(|p| {
+        p["text"].as_str().is_some_and(|text| text.contains("g-1") && text.contains("목표 없이"))
+    }), "a non-urgent alert reached the owner's room");
     hub.stop();
 }
 
@@ -1002,19 +965,10 @@ fn claims_object_on_unsent_work_and_failing_checks_and_close_survives_a_crash() 
 /// until the resume, and the turn a held lane starts is its own (a background job's result).
 #[test]
 fn pause_resume_and_a_held_lane_that_turns() {
-    let fake = FakeDiscord::start();
     let (mut hub, work) = lane_hub("");
-    let token = hub.private_file("token", "fake-token");
-    fake.channel(CH, 0, None);
-    fake.thread(THREAD, CH);
-    let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
     start(&mut hub);
-    open(
-        &hub,
-        "p-1",
-        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
-    );
+    let thread = open_in_web_thread(&hub, "p-1", &work);
+    let web = Web::new(&hub);
     let rec = record(&hub, "p-1");
     let id = rec["session_id"].as_str().unwrap();
     let session_file = || std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
@@ -1031,21 +985,11 @@ fn pause_resume_and_a_held_lane_that_turns() {
         (json!("held"), "paused".to_string())
     );
     // The owner writes in the lane's thread: the message is the lane's and waits while it is held.
-    hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
-    });
-    fake.say(FakeDiscord::message(
-        THREAD,
-        700_000_000_000_000_001,
-        OWNER,
-        "how is it going?",
-    ));
-    // Handed to the lane: its answer is the lane's, so the relay counts no answer waiting for it.
-    hub.until(WAIT, || (handed_to(&hub, "p-1") == 1).then_some(()));
-    assert_eq!(
-        hub.json(&["discord", "status", "--json"])["counts"]["answers_waiting"],
-        0
-    );
+    let pending = web.send(&thread, "how is it going?");
+    web.wait_post(&thread, WAIT, |p| p["id"] == pending.id && p["mark"] == "seen");
+    assert!(!web.posts(Some(&thread)).iter().any(|p| {
+        p["kind"] == "answer" && p["reply_to"] == pending.message
+    }));
     // The held lane turns by itself: it stays held, the lead hears it once for the stretch.
     let held_alerts = || {
         events_of(&hub, "lane.alert")
@@ -1087,25 +1031,13 @@ fn pause_resume_and_a_held_lane_that_turns() {
 /// its budget keeps them out, and the lead hears the real reason.
 #[test]
 fn a_lane_waiting_with_its_own_paused_goal_gets_the_answer() {
-    let fake = FakeDiscord::start();
     let (mut hub, work) = lane_hub("[lanes.oversight]\nsweep = \"1s\"\n");
-    let token = hub.private_file("token", "fake-token");
-    fake.channel(CH, 0, None);
-    fake.thread(THREAD, CH);
-    let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
     start(&mut hub);
-    open(
-        &hub,
-        "w-1",
-        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
-    );
+    let thread = open_in_web_thread(&hub, "w-1", &work);
+    let web = Web::new(&hub);
     let rec = record(&hub, "w-1");
     let id = rec["session_id"].as_str().unwrap();
     let session_file = || std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
-    hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
-    });
     // The lane sets its goal to `status` in a turn of its own, as OMP's goal tool does while the
     // lane waits on the owner.
     let set_goal_in_a_turn = |status: &str| {
@@ -1117,12 +1049,7 @@ fn a_lane_waiting_with_its_own_paused_goal_gets_the_answer() {
         });
     };
     set_goal_in_a_turn("paused");
-    fake.say(FakeDiscord::message(
-        THREAD,
-        700_000_000_000_000_001,
-        OWNER,
-        "A, the first design",
-    ));
+    web.send(&thread, "A, the first design");
     hub.until(WAIT, || {
         session_file().contains("A, the first design").then_some(())
     });
@@ -1151,12 +1078,7 @@ fn a_lane_waiting_with_its_own_paused_goal_gets_the_answer() {
     // A goal blocked by its budget is not the lane's to lift: the message waits and the lead
     // hears why.
     set_goal_in_a_turn("budget-limited");
-    fake.say(FakeDiscord::message(
-        THREAD,
-        700_000_000_000_000_002,
-        OWNER,
-        "any news?",
-    ));
+    web.send(&thread, "any news?");
     hub.until(WAIT, || {
         events_of(&hub, "lane.alert")
             .into_iter()
@@ -1471,22 +1393,13 @@ fn a_step_with_new_evidence_starts_a_new_round() {
 /// and the owner's language, not in his home room.
 #[test]
 fn work_in_the_worktree_holds_off_the_stall_and_the_alert_goes_to_the_thread() {
-    let fake = FakeDiscord::start();
     let (mut hub, work) = lane_hub(
         "[lanes.oversight]\nfirst_reminder = \"1s\"\nsecond_reminder = \"2s\"\nstall = \"4s\"\nsweep = \"1s\"\n",
     );
     git(&work, &["init", "-q"]);
-    let token = hub.private_file("token", "fake-token");
-    fake.channel(CH, 0, None);
-    fake.thread(THREAD, CH);
-    let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
     start(&mut hub);
-    open(
-        &hub,
-        "w-1",
-        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
-    );
+    let thread = open_in_web_thread(&hub, "w-1", &work);
+    let web = Web::new(&hub);
     let stalls = |hub: &TestHub| {
         events_of(hub, "lane.alert")
             .into_iter()
@@ -1501,18 +1414,15 @@ fn work_in_the_worktree_holds_off_the_stall_and_the_alert_goes_to_the_thread() {
     assert_eq!(stalls(&hub), 0, "a lane busy editing was called stalled");
     // Idle now: the stall alert comes, in the lane's thread and in Korean.
     hub.until(WAIT, || (stalls(&hub) == 1).then_some(()));
-    let posted = fake.wait(WAIT, |f| {
-        f.bot_messages(THREAD)
-            .into_iter()
-            .find(|m| m["content"].as_str().unwrap().contains(STALL))
+    let posted = web.wait_post(&thread, WAIT, |p| {
+        p["text"].as_str().is_some_and(|text| text.contains(STALL))
     });
-    let text = posted["content"].as_str().unwrap();
+    let text = posted["text"].as_str().unwrap();
     assert!(text.starts_with("w-1: "), "{text}");
     assert!(
-        !fake
-            .bot_messages(CH)
-            .iter()
-            .any(|m| m["content"].as_str().unwrap().contains(STALL)),
+        !web.posts(Some(HOME)).iter().any(|p| {
+            p["text"].as_str().is_some_and(|text| text.contains(STALL))
+        }),
         "the stall alert also reached the home room"
     );
     hub.stop();
@@ -1523,25 +1433,15 @@ fn work_in_the_worktree_holds_off_the_stall_and_the_alert_goes_to_the_thread() {
 /// it is, in the lane's thread and the owner's language.
 #[test]
 fn a_long_turn_with_changing_files_is_not_stuck_until_the_files_stop() {
-    let fake = FakeDiscord::start();
     let (mut hub, work) = lane_hub(
         "[lanes.oversight]\nfirst_reminder = \"1m\"\nsecond_reminder = \"2m\"\nstall = \"10m\"\n\
          busy = \"3s\"\nquiet = \"3s\"\nsweep = \"1s\"\n",
     );
     git(&work, &["init", "-q"]);
-    let token = hub.private_file("token", "fake-token");
-    fake.channel(CH, 0, None);
-    fake.thread(THREAD, CH);
-    let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
     start(&mut hub);
     // The brief's turn runs until released: one long turn.
     std::fs::write(data(&hub).join("hold"), "Lane instructions").unwrap();
-    open(
-        &hub,
-        "k-1",
-        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
-    );
+    let thread = open_in_web_thread(&hub, "k-1", &work);
     let stuck = |hub: &TestHub| {
         events_of(hub, "lane.alert")
             .into_iter()
@@ -1560,12 +1460,10 @@ fn a_long_turn_with_changing_files_is_not_stuck_until_the_files_stop() {
     );
     // The files stop changing; the turn goes on: stuck.
     hub.until(WAIT, || (stuck(&hub) == 1).then_some(()));
-    let posted = fake.wait(WAIT, |f| {
-        f.bot_messages(THREAD)
-            .into_iter()
-            .find(|m| m["content"].as_str().unwrap().contains(STUCK))
+    let posted = Web::new(&hub).wait_post(&thread, WAIT, |p| {
+        p["text"].as_str().is_some_and(|text| text.contains(STUCK))
     });
-    assert!(posted["content"].as_str().unwrap().starts_with("k-1: "));
+    assert!(posted["text"].as_str().unwrap().starts_with("k-1: "));
     std::fs::write(data(&hub).join("release"), "").unwrap();
     hub.stop();
 }
@@ -1642,23 +1540,14 @@ fn a_long_turn_that_keeps_reporting_is_not_stuck_until_it_stops() {
 /// paths are cleaned; each report posts at most once.
 #[test]
 fn reports_reach_the_thread_by_policy() {
-    let fake = FakeDiscord::start();
     let (mut hub, work) = lane_hub("[lanes.oversight]\nthread_quiet = \"3s\"\nsweep = \"1s\"\n");
-    let token = hub.private_file("token", "fake-token");
-    fake.channel(CH, 0, None);
-    fake.thread(THREAD, CH);
-    let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
     start(&mut hub);
-    open(
-        &hub,
-        "t-1",
-        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
-    );
+    let thread = open_in_web_thread(&hub, "t-1", &work);
+    let web = Web::new(&hub);
     let rec = record(&hub, "t-1");
     let (mut b, _) = hello(&hub, &rec);
     let home = hub.root.join("home");
-    let posts = || fake.bot_messages(THREAD);
+    let posts = || web.lane_texts(&thread);
     b.lane_tool(
         "p1",
         &rec["session_id"],
@@ -1666,11 +1555,11 @@ fn reports_reach_the_thread_by_policy() {
     );
     std::thread::sleep(Duration::from_secs(1));
     assert!(posts().is_empty(), "progress waits for the quiet rule");
-    let progress = fake.wait(WAIT, |f| {
-        let p = f.bot_messages(THREAD);
+    let progress = hub.until(WAIT, || {
+        let p = posts();
         (!p.is_empty()).then_some(p)
     });
-    assert!(progress[0]["content"].as_str().unwrap().contains("halfway"));
+    assert!(progress[0].contains("halfway"));
     let stuck = format!(
         "blocked on {}/notes.txt and /etc/hosts, see https://ci.example/run?id=7",
         home.display()
@@ -1684,7 +1573,7 @@ fn reports_reach_the_thread_by_policy() {
         let p = posts();
         (p.len() >= 2).then_some(p)
     });
-    let text = second[1]["content"].as_str().unwrap();
+    let text = &second[1];
     assert!(text.starts_with("Lane update:"), "{text}");
     assert!(
         text.contains("~/notes.txt and [path removed], see")
@@ -1707,7 +1596,7 @@ fn reports_reach_the_thread_by_policy() {
     std::thread::sleep(Duration::from_secs(4));
     let all = posts();
     assert_eq!(all.len(), 3, "each report posts at most once: {all:?}");
-    assert!(all[2]["content"].as_str().unwrap().contains("all done"));
+    assert!(all[2].contains("all done"));
     let reports = lane(&hub, "reports", &json!({ "key": "t-1" })).unwrap();
     let relay: Vec<(String, String)> = reports
         .as_array()
@@ -1734,22 +1623,19 @@ fn reports_reach_the_thread_by_policy() {
     hub.stop();
 }
 
-/// EVR req. 64-66: a report's attachments go with its thread post as Discord files; a refused file
-/// refuses the whole report, nothing stored; a lane without a Discord thread cannot attach.
+/// A report's permitted files are downloadable from its thread. Refusing a file stores no report;
+/// a lane without a web thread cannot attach.
 #[test]
 fn report_attachments_reach_the_thread() {
-    let (fake, mut hub, work) = question_hub();
+    let (mut hub, work) = question_hub();
     std::fs::create_dir_all(work.join("mock")).unwrap();
     std::fs::create_dir_all(work.join(".hidden")).unwrap();
     std::fs::write(work.join("mock/before.png"), b"\x89PNG before").unwrap();
     std::fs::write(work.join("mock/a.webp"), b"RIFF a").unwrap();
     std::fs::write(work.join(".hidden/c.png"), b"x").unwrap();
     std::fs::write(work.join("mock/run.sh"), b"x").unwrap();
-    open(
-        &hub,
-        "att-1",
-        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
-    );
+    let thread = open_in_web_thread(&hub, "att-1", &work);
+    let web = Web::new(&hub);
     let rec = record(&hub, "att-1");
     let (mut b, _) = hello(&hub, &rec);
     let reports = || {
@@ -1790,26 +1676,28 @@ fn report_attachments_reach_the_thread() {
             .contains("2 file(s) attached"),
         "{said}"
     );
-    let post = fake.wait(WAIT, |f| {
-        f.calls("POST", &format!("/channels/{THREAD}/messages"))
-            .into_iter()
-            .find(|s| !s.files.is_empty())
+    let post = web.wait_post(&thread, WAIT, |p| {
+        p["kind"] == "lane" && p["files"].as_array().is_some_and(|files| !files.is_empty())
     });
-    assert_eq!(
-        post.files,
-        vec![("before.png".to_string(), 11), ("a.webp".to_string(), 6)]
-    );
-    let content = post.body["content"].as_str().unwrap();
-    assert!(
-        content.starts_with("Lane update: which mockup?"),
-        "{content}"
-    );
-    assert_eq!(post.body["attachments"][1]["filename"], "a.webp");
+    let text = post["text"].as_str().unwrap();
+    assert!(text.starts_with("Lane update: which mockup?"), "{text}");
+    let files = post["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{post}");
+    for (index, name, size, bytes) in [
+        (0, "before.png", 11, "iVBORyBiZWZvcmU="),
+        (1, "a.webp", 6, "UklGRiBh"),
+    ] {
+        let file = web.ok("web.file", &json!({ "post": post["id"], "index": index }));
+        assert_eq!(file["name"], name);
+        assert_eq!(file["size"], size);
+        assert_eq!(file["data_b64"], bytes);
+        assert_eq!(file["done"], true);
+    }
     hub.until(WAIT, || {
         let rows = lane(&hub, "reports", &json!({ "key": "att-1" })).unwrap();
         (rows[0]["relay"] == "posted").then_some(())
     });
-    assert_eq!(fake.bot_messages(THREAD).len(), 1);
+    assert_eq!(web.lane_texts(&thread).len(), 1);
     open(&hub, "att-2", &json!({ "cwd": work }));
     let bare = record(&hub, "att-2");
     let (mut b2, _) = hello(&hub, &bare);
@@ -1820,7 +1708,7 @@ fn report_attachments_reach_the_thread() {
     );
     assert_eq!(refused["error"], true, "{refused}");
     assert!(
-        refused["text"].as_str().unwrap().contains("Discord thread"),
+        refused["text"].as_str().unwrap().contains("web thread"),
         "{refused}"
     );
     drop((b, b2));
@@ -1832,7 +1720,6 @@ fn report_attachments_reach_the_thread() {
 #[test]
 fn hub_restart_brings_lanes_back_on_their_files() {
     let (mut hub, _) = lane_hub("");
-    let owner = owner_room(&hub);
     start(&mut hub);
     for key in ["a-1", "a-2", "a-3"] {
         open(&hub, key, &json!({}));
@@ -1874,14 +1761,10 @@ fn hub_restart_brings_lanes_back_on_their_files() {
     let text = recap[0]["text"].as_str().unwrap();
     assert!(text.contains("a-3: held:"), "{text}");
     assert!(text.contains("a-1: restarted; goal active"), "{text}");
-    owner.wait(WAIT, |fake| {
-        fake.bot_messages(CH)
-            .iter()
-            .any(|message| {
-                let text = message["content"].as_str().unwrap();
-                text.contains("a-1: restarted") && text.contains("a-3: held:")
-            })
-            .then_some(())
+    Web::new(&hub).wait_post(HOME, WAIT, |p| {
+        p["text"].as_str().is_some_and(|text| {
+            text.contains("a-1: restarted") && text.contains("a-3: held:")
+        })
     });
     hub.stop();
 }
@@ -1989,9 +1872,8 @@ fn lead_tool(bridge: &mut Bridge, session: &Value, call: &str, input: Value) -> 
     )
 }
 
-/// The messages a test cites for an owner-bound lead op (plan §7): the owner's own words, a
-/// stranger's message, the owner's forward of it, and the stranger's message his reply quotes
-/// (`[data]` to the lead). Each is `discord:<room>/<message>`.
+/// The owner's own words and three invalid citations: a nonowner post, a quote-only owner post,
+/// and the nonowner post written as a cited excerpt.
 struct Cited {
     own: String,
     stranger: String,
@@ -1999,40 +1881,35 @@ struct Cited {
     quoted: String,
 }
 
-/// Says them in the owner's room, `base` and up as IDs, and waits until the lead has read the
-/// owner's three. Discord passes a bare forward by, so this one carries a file: it reaches the lead
-/// with no words of the owner's own.
-fn owner_says(fake: &FakeDiscord, hub: &TestHub, base: u64, text: &str) -> Cited {
-    let stranger = "400000000000000077";
-    let first = base.to_string();
-    fake.say(FakeDiscord::message(CH, base, stranger, text));
-    let mut forward = FakeDiscord::message(CH, base + 1, OWNER, "");
-    forward["message_reference"] = json!({ "type": 1, "message_id": first, "channel_id": CH });
-    forward["message_snapshots"] = json!([{ "message": { "content": text } }]);
-    forward["attachments"] =
-        json!([{ "filename": "a.txt", "url": "https://cdn.example/a.txt", "size": 1 }]);
-    fake.say(forward);
-    let mut reply = FakeDiscord::message(CH, base + 2, OWNER, "noted");
-    reply["message_reference"] = json!({ "message_id": first, "channel_id": CH });
-    reply["referenced_message"] = FakeDiscord::message(CH, base, stranger, text);
-    fake.say(reply);
-    fake.say(FakeDiscord::message(CH, base + 3, OWNER, text));
-    // The owner-word check reads the hub's hand-off record, not the session file.
+fn owner_says(hub: &TestHub, text: &str) -> Cited {
+    let web = Web::new(hub);
+    let warmup = web.send(HOME, "Show an example response");
+    let reply = web.answer_to(HOME, &warmup, WAIT);
+    let quote_only = web.ok(
+        "web.send",
+        &json!({
+            "room": HOME, "text": "", "reply_to": reply["message"],
+            "request_id": format!("quote-only-{}", reply["id"]),
+        }),
+    );
+    let own = web.send(HOME, text);
     hub.until(WAIT, || {
-        (1..=3).all(|n| handed(hub, base + n)).then_some(())
+        [quote_only["id"].as_i64().unwrap(), own.id]
+            .iter()
+            .all(|id| web_target(hub, HOME, *id).as_deref() == Some("lead"))
+            .then_some(())
     });
-    let cite = |id: u64| format!("discord:{CH}/{id}");
     Cited {
-        own: cite(base + 3),
-        stranger: cite(base),
-        forward: cite(base + 1),
-        quoted: format!("[discord {CH}/{base}]"),
+        own: own.message,
+        stranger: reply["message"].as_str().unwrap().to_string(),
+        forward: quote_only["message"].as_str().unwrap().to_string(),
+        quoted: format!("[web {HOME}/{}]", reply["id"]),
     }
 }
 
 #[test]
 fn owner_word_closes_unsent_work_and_failed_checks_without_reasking() {
-    let (fake, mut hub, work) = question_hub();
+    let (mut hub, work) = question_hub();
     let repo = pushed_repo(&work);
     open(
         &hub,
@@ -2048,9 +1925,7 @@ fn owner_word_closes_unsent_work_and_failed_checks_without_reasking() {
     let (why, error) = lead_tool(&mut bridge, session, "close-guard", call.clone());
     assert!(error && why.contains("unsent work"), "{why}");
     let words = owner_says(
-        &fake,
         &hub,
-        800_000_000_000_001_001,
         "I merged it myself; abandon unsent work and close owner-close now",
     );
     for (n, message) in [&words.stranger, &words.forward, &words.quoted]
@@ -2091,7 +1966,7 @@ fn clean_repository_without_a_remote_has_nothing_to_send() {
 
 #[test]
 fn owner_word_opens_past_lane_count_and_pressure_holds() {
-    let (fake, mut hub, _) = question_hub();
+    let (mut hub, _) = question_hub();
     open(&hub, "limit-one", &json!({}));
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&config.replace("[lanes]\n", "[lanes]\nmax = 1\n"));
@@ -2105,9 +1980,7 @@ fn owner_word_opens_past_lane_count_and_pressure_holds() {
     let (why, error) = lead_tool(&mut bridge, session, "open-guard", call.clone());
     assert!(error && why.contains("maximum"), "{why}");
     let words = owner_says(
-        &fake,
         &hub,
-        800_000_000_000_001_101,
         "Open limit-two and pressure-three even past the lane count and pressure holds",
     );
     for (n, message) in [&words.stranger, &words.forward, &words.quoted]
@@ -2140,7 +2013,7 @@ fn owner_word_opens_past_lane_count_and_pressure_holds() {
 
 #[test]
 fn owner_word_updates_omps_cost_ceiling_and_continues_the_lane() {
-    let (fake, mut hub, _) = question_hub();
+    let (mut hub, _) = question_hub();
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!("{config}\n[lanes.oversight]\nsweep = \"1s\"\n"));
     assert!(hub.cli(&["config", "reload"]).status.success());
@@ -2161,9 +2034,7 @@ fn owner_word_updates_omps_cost_ceiling_and_continues_the_lane() {
     let (why, error) = lead_tool(&mut bridge, session, "cost-guard", call.clone());
     assert!(error, "{why}");
     let words = owner_says(
-        &fake,
         &hub,
-        800_000_000_000_001_201,
         "Raise owner-cost to 2 dollars and continue",
     );
     for (n, message) in [&words.stranger, &words.forward, &words.quoted]
@@ -2190,9 +2061,7 @@ fn owner_word_updates_omps_cost_ceiling_and_continues_the_lane() {
         "{argv}"
     );
     let words = owner_says(
-        &fake,
         &hub,
-        800_000_000_000_001_301,
         "Remove owner-cost's cost ceiling and restart now",
     );
     let off = json!({"op": "lane.ceiling", "key": "owner-cost", "ceilings": {"cost": "off"}, "message": words.own});
@@ -2213,7 +2082,7 @@ fn owner_word_updates_omps_cost_ceiling_and_continues_the_lane() {
 
 #[test]
 fn owner_word_restarts_a_busy_lane_without_waiting_for_idle() {
-    let (fake, mut hub, _) = question_hub();
+    let (mut hub, _) = question_hub();
     open(&hub, "owner-cost", &json!({}));
     let before = record(&hub, "owner-cost");
     let (mut bridge, meta) = lead_bridge(&hub);
@@ -2222,9 +2091,7 @@ fn owner_word_restarts_a_busy_lane_without_waiting_for_idle() {
     let (why, _) = lead_tool(&mut bridge, session, "restart-guard", restart.clone());
     assert!(why.contains("only a closed, lost or parked"), "{why}");
     let words = owner_says(
-        &fake,
         &hub,
-        800_000_000_000_001_401,
         "Restart owner-cost right now",
     );
     for (n, message) in [&words.stranger, &words.forward, &words.quoted]
@@ -2263,12 +2130,11 @@ fn owner_word_restarts_a_busy_lane_without_waiting_for_idle() {
     hub.stop();
 }
 
-/// COORD req. 47, plan §7: the lead creates the owner notes only on the owner's own message, once;
-/// a stranger's message, a forward, a quoted message and an invented citation create nothing. A
-/// save before that is refused and one after it passes the check.
+/// The lead creates notes once on the owner's written request; a nonowner post, a quote-only
+/// post and an invented citation create nothing. Saving requires those notes to exist.
 #[test]
 fn lead_creates_owner_notes_on_the_owners_request() {
-    let (fake, mut hub, _work) = question_hub();
+    let (mut hub, _work) = question_hub();
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
     let save = json!({ "op": "profile.save", "text": "# Owner notes\n" });
@@ -2276,14 +2142,14 @@ fn lead_creates_owner_notes_on_the_owners_request() {
     assert!(err && why.contains("profile.create"), "{why}");
     let (why, err) = lead_tool(&mut b, &s, "p2", json!({ "op": "profile.create" }));
     assert!(err && why.contains("message"), "{why}");
-    let said = owner_says(&fake, &hub, 800_000_000_000_000_301, "keep owner notes");
+    let said = owner_says(&hub, "keep owner notes");
     for (n, message) in [
         json!(null),
         json!(42),
         json!(" "),
         json!("first\nsecond"),
         json!("x".repeat(401)),
-        json!("discord:1/2"),
+        json!("web:home/9223372036854775807"),
         json!(said.stranger),
         json!(said.forward),
         json!(said.quoted),
@@ -2337,13 +2203,12 @@ fn lead_creates_owner_notes_on_the_owners_request() {
 /// (here: no install to update) is told to the owner with the message that asked for it.
 #[test]
 fn the_lead_updates_only_on_the_owners_word() {
-    let (fake, mut hub, _work) = question_hub();
+    let (mut hub, _work) = question_hub();
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
-    let base = 800_000_000_000_000_401;
-    // The lead's turn on the owner's own message (the last one said) waits for `release`.
-    std::fs::write(data(&hub).join("hold"), format!("{CH}/{}", base + 3)).unwrap();
-    let said = owner_says(&fake, &hub, base, "update cataly");
+    // The lead's turn on the owner's own message waits for `release`.
+    std::fs::write(data(&hub).join("hold"), "update cataly").unwrap();
+    let said = owner_says(&hub, "update cataly");
     let log = hub.state().join("logs/update.log");
     for (n, message) in [
         None,
@@ -2373,14 +2238,12 @@ fn the_lead_updates_only_on_the_owners_word() {
     assert!(err && why.contains("already under way"), "{why}");
     assert!(!log.exists(), "nothing starts before the reply is posted");
     std::fs::write(data(&hub).join("release"), "").unwrap();
-    let told = hub.until(Duration::from_secs(60), || {
-        fake.bot_messages(CH).into_iter().find_map(|m| {
-            m["content"]
-                .as_str()
-                .filter(|c| c.contains("update.install"))
-                .map(str::to_string)
-        })
+    let posted = Web::new(&hub).wait_post(HOME, Duration::from_secs(60), |p| {
+        p["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("update.install") && s.contains("kept running"))
     });
+    let told = posted["text"].as_str().unwrap();
     assert!(
         told.contains(&said.own) && told.contains("kept running"),
         "{told}"
@@ -2400,12 +2263,12 @@ fn the_lead_updates_only_on_the_owners_word() {
 /// again; a stranger's message, a forward, a quoted message or no message runs none of them.
 #[test]
 fn owner_bound_ops_run_on_the_owners_word_only() {
-    let (fake, mut hub, _work) = question_hub();
+    let (mut hub, _work) = question_hub();
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
-    let base = 800_000_000_000_000_501;
-    std::fs::write(data(&hub).join("hold"), format!("{CH}/{}", base + 3)).unwrap();
-    let said = owner_says(&fake, &hub, base, "reload, use the reset and restart");
+    let text = "reload, use the reset and restart";
+    std::fs::write(data(&hub).join("hold"), text).unwrap();
+    let said = owner_says(&hub, text);
     let resets = data(&hub).join("resets");
     let status = |hub: &TestHub| {
         let out = hub.cli(&["status", "--json"]);
@@ -2490,27 +2353,20 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
     hub.stop();
 }
 
-fn question_hub() -> (FakeDiscord, TestHub, PathBuf) {
-    let fake = FakeDiscord::start();
+fn question_hub() -> (TestHub, PathBuf) {
     let (mut hub, work) = lane_hub("");
-    let token = hub.private_file("token", "fake-token");
-    fake.channel(CH, 0, None);
-    fake.thread(THREAD, CH);
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!(
-        "{config}{}[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
-        fake.config(&token, OWNER, &[CH]),
+        "{config}[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
         work.display()
     ));
     start(&mut hub);
-    hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
-    });
-    (fake, hub, work)
+    Web::new(&hub).ready(WAIT);
+    (hub, work)
 }
 
 fn question_input(thread: Option<String>, room: Option<&str>) -> Value {
-    let mut v = json!({ "op": "question.ask", "text": "Which?", "source": "discord:1:2",
+    let mut v = json!({ "op": "question.ask", "text": "Which?", "source": "lane:abstract",
         "options": ["a", "b"] });
     if let Some(t) = thread {
         v["thread"] = json!(t);
@@ -2524,14 +2380,22 @@ fn question_input(thread: Option<String>, room: Option<&str>) -> Value {
 /// Destination precedence and explicit refusals use the same posting path as lane questions.
 #[test]
 fn question_destinations_follow_parameters_and_refuse_invalid_rooms() {
-    let (fake, mut hub, _work) = question_hub();
+    let (mut hub, work) = question_hub();
+    let thread = open_in_web_thread(&hub, "destination", &work);
+    let web = Web::new(&hub);
+    let questions = |room| {
+        web.posts(Some(room))
+            .into_iter()
+            .filter(|p| p["kind"] == "question")
+            .count()
+    };
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
     for (n, (thread, room, expected)) in [
-        (Some(format!("discord:{THREAD}")), Some(CH), CH),
-        (Some(format!("discord:{THREAD}")), Some(" "), THREAD),
-        (Some("telegram:5".into()), None, CH),
-        (None, None, CH),
+        (Some(format!("web:{thread}")), Some(HOME), HOME),
+        (Some(format!("web:{thread}")), Some(" "), thread.as_str()),
+        (Some("telegram:5".into()), None, HOME),
+        (None, None, HOME),
     ]
     .into_iter()
     .enumerate()
@@ -2542,107 +2406,100 @@ fn question_destinations_follow_parameters_and_refuse_invalid_rooms() {
             "{said}"
         );
     }
-    assert_eq!(
-        (fake.bot_messages(THREAD).len(), fake.bot_messages(CH).len()),
-        (1, 3)
-    );
+    assert_eq!((questions(&thread), questions(HOME)), (1, 3));
     let (before, _) = lead_tool(&mut b, &s, "before", json!({ "op": "questions" }));
-    let denied = "123456789012345678";
-    fake.script_in(denied, &[403]);
-    for (n, room) in [format!("discord:{CH}"), denied.into()].iter().enumerate() {
-        let input = question_input(Some(format!("discord:{THREAD}")), Some(room));
+    for (n, room) in ["web:home", "home/other"].iter().enumerate() {
+        let input = question_input(Some(format!("web:{thread}")), Some(room));
         let (why, err) = lead_tool(&mut b, &s, &format!("bad{n}"), input);
         assert!(err && why.contains("room"), "{why}");
     }
     let (after, _) = lead_tool(&mut b, &s, "after", json!({ "op": "questions" }));
     assert_eq!(before, after, "nothing recorded");
-    assert_eq!(
-        (fake.bot_messages(THREAD).len(), fake.bot_messages(CH).len()),
-        (1, 3)
-    );
+    assert_eq!((questions(&thread), questions(HOME)), (1, 3));
     drop(b);
     hub.stop();
 }
 
-/// Both typed and button answers in a lane's thread reach the lead; later ordinary replies do not.
+/// A typed answer and an explicit web choice reach the lead; ordinary follow-ups go to the lane.
 #[test]
 fn question_ask_posts_in_its_thread() {
-    let (fake, mut hub, work) = question_hub();
-    open(
-        &hub,
-        "q-1",
-        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
-    );
+    let (mut hub, work) = question_hub();
+    let thread = open_in_web_thread(&hub, "q-1", &work);
+    let web = Web::new(&hub);
     let rec = record(&hub, "q-1");
     let lane_file = || std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
     let lead = hub.json(&["lead", "status", "--json"]);
     let lead_file = PathBuf::from(lead["session"]["session_file"].as_str().unwrap());
-    let in_thread = || Some(format!("discord:{THREAD}"));
-    let posts = |room: &str| fake.bot_messages(room).len();
-    // The thread, when no room is given.
-    let (said, err) = lead_tool(&mut b, &s, "q1", question_input(in_thread(), None));
-    assert!(
-        !err && said.contains(&format!("posted in {THREAD}")),
-        "{said}"
-    );
-    assert_eq!((posts(THREAD), posts(CH)), (1, 0));
-    let asked = fake.bot_messages(THREAD)[0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    // The owner answers the lead's question in the lane's thread: the lead gets it, the lane not.
-    let mut reply = FakeDiscord::message(THREAD, 700_000_000_000_000_001, OWNER, "1");
-    reply["message_reference"] = json!({ "message_id": asked, "channel_id": THREAD });
-    fake.say(reply);
-    hub.until(WAIT, || {
-        std::fs::read_to_string(&lead_file)
-            .unwrap()
-            .contains("answers question")
-            .then_some(())
-    });
-    assert!(
-        !lane_file().contains("answers question"),
-        "the lane does not get it"
-    );
-    // A later reply to the settled question is the lane's again.
-    let mut later = FakeDiscord::message(THREAD, 700_000_000_000_000_002, OWNER, "late follow-up");
-    later["message_reference"] = json!({ "message_id": asked, "channel_id": THREAD });
-    fake.say(later);
-    hub.until(WAIT, || {
-        lane_file().contains("late follow-up").then_some(())
-    });
-    // A reply to any other message in the lane's thread is still the lane's.
-    let mut other = FakeDiscord::message(THREAD, 700_000_000_000_000_004, OWNER, "lane reply");
-    other["message_reference"] =
-        json!({ "message_id": "700000000000000001", "channel_id": THREAD });
-    fake.say(other);
-    hub.until(WAIT, || lane_file().contains("lane reply").then_some(()));
-    // A second question in the same lane thread is answered by button, not handed to the lane.
-    let (said, err) = lead_tool(&mut b, &s, "q-button", question_input(in_thread(), None));
-    assert!(!err, "{said}");
-    let id = said.split_whitespace().nth(1).unwrap();
-    let message = said.split_whitespace().last().unwrap();
-    fake.press(OWNER, THREAD, message, &format!("cy:{id}:1"));
-    hub.until(WAIT, || {
-        std::fs::read_to_string(&lead_file)
-            .unwrap()
-            .contains(&format!("question {id}"))
-            .then_some(())
-    });
-    let edited = fake.wait(WAIT, |f| {
-        f.bot_messages(THREAD)
+    let in_thread = || Some(format!("web:{thread}"));
+    let post_question = |bridge: &mut Bridge, call: &str| {
+        let (said, err) = lead_tool(bridge, &s, call, question_input(in_thread(), None));
+        assert!(!err && said.contains(&format!("posted in {thread}")), "{said}");
+        web.posts(Some(&thread))
             .into_iter()
-            .find(|m| m["id"] == message && m["components"].as_array().is_some_and(Vec::is_empty))
+            .rev()
+            .find(|p| p["kind"] == "question")
+            .unwrap()
+    };
+    let reply = |id, text, target: &Value| {
+        web.ok("web.send", &json!({
+            "room": thread, "text": text, "reply_to": target["message"], "request_id": id,
+        }))
+    };
+    let asked = post_question(&mut b, "q1");
+    assert!(!web.posts(Some(HOME)).iter().any(|p| p["kind"] == "question"));
+    let typed = reply("q-typed", "the first design please", &asked);
+    hub.until(WAIT, || {
+        (web_target(&hub, &thread, typed["id"].as_i64().unwrap()).as_deref() == Some("lead"))
+            .then_some(())
     });
-    assert!(
-        edited["content"].as_str().unwrap().contains("2. b"),
-        "{edited}"
+    assert!(!lane_file().contains("the first design please"));
+    let (said, err) = lead_tool(&mut b, &s, "q-settle", json!({
+        "op": "question.answer", "id": asked["question"]["id"],
+        "message": typed["id"].to_string(), "text": "the first design please",
+    }));
+    assert!(!err, "{said}");
+    assert_eq!(
+        web.posts(Some(&thread)).into_iter().find(|p| p["id"] == asked["id"]).unwrap()
+            ["question"]["state"],
+        "answered"
     );
-    assert!(
-        !lane_file().contains(id),
-        "the button answer belongs to the lead"
+
+    // A reply to the settled question and a reply to an ordinary post go to the lane.
+    reply("q-later", "late follow-up", &asked);
+    hub.until(WAIT, || lane_file().contains("late follow-up").then_some(()));
+    reply("q-other", "lane reply", &typed);
+    hub.until(WAIT, || lane_file().contains("lane reply").then_some(()));
+
+    let choice = post_question(&mut b, "q-choice");
+    let id = choice["question"]["id"].as_str().unwrap();
+    let mut answer = json!({
+        "room": HOME, "post": choice["id"], "question": id, "option": 2, "request_id": "q-choice",
+    });
+    assert_eq!(
+        web.call("web.answer", &answer).unwrap_err()["code"],
+        "refused",
+        "cannot answer in a different room"
+    );
+    answer["room"] = json!(thread);
+    let recorded = web.ok("web.answer", &answer);
+    assert_eq!(recorded["outcome"], "owner web answer: option 2 (b)");
+    assert_eq!(web.ok("web.answer", &answer), recorded);
+    let notified = format!("[question {id}] The owner answered");
+    hub.until(WAIT, || {
+        let text = std::fs::read_to_string(&lead_file).unwrap();
+        text.contains(&notified).then_some(())
+    });
+    assert_eq!(
+        std::fs::read_to_string(&lead_file).unwrap().matches(&notified).count(),
+        1
+    );
+    assert!(!lane_file().contains(&notified), "the choice belongs to the lead");
+    assert_eq!(
+        web.posts(Some(&thread)).into_iter().find(|p| p["id"] == choice["id"]).unwrap()
+            ["question"]["state"],
+        "answered"
     );
     drop(b);
     hub.stop();
@@ -2784,7 +2641,7 @@ fn onboarding_consent_is_stored_and_other_work_runs() {
     assert!(err, "a tool before consent is refused");
     // Work goes on while onboarding runs: questions, lanes and reads (these were refused before
     // 0.2.9).
-    let ask = json!({ "op": "question.ask", "text": "Which?", "source": "discord:1:2", "options": ["a", "b"] });
+    let ask = question_input(None, None);
     let (why, _) = lead_tool(&mut b, &s, "o4", ask.clone());
     assert!(!why.contains("onboarding"), "{why}");
     let (why, _) = lead_tool(&mut b, &s, "o5", json!({ "op": "lane.open", "key": "k" }));
@@ -2864,42 +2721,18 @@ fn holds(file: &Value, text: &str) -> bool {
         .is_some_and(|t| t.contains(text))
 }
 
-/// Two lanes on one thread: the first completed close leaves the thread open for the other lane
-/// (no `[done]`, no archive); the last one marks it done and archives it (LANE req. 42, DESIGN C17).
+/// When two lanes share a thread, the first completed close keeps it open. Only the last close
+/// marks it done and archives it.
 #[test]
 fn a_completed_lane_leaves_a_thread_another_lane_uses_open() {
-    let fake = FakeDiscord::start();
     let (mut hub, work) = lane_hub("");
-    let token = hub.private_file("token", "fake-token");
-    fake.channel(CH, 0, None);
-    fake.named_thread(THREAD, CH, "Shared work");
-    let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
     start(&mut hub);
-    for key in ["shared-a", "shared-b"] {
-        open(
-            &hub,
-            key,
-            &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
-        );
-    }
-    let ending = |f: &FakeDiscord| {
-        f.calls("PATCH", &format!("/channels/{THREAD}"))
-            .into_iter()
-            .filter(|c| {
-                c.body["archived"] == true
-                    || c.body["name"]
-                        .as_str()
-                        .is_some_and(|n| n.starts_with("[done]"))
-            })
-            .collect::<Vec<_>>()
-    };
-    // Status words reach the thread.
-    fake.wait(WAIT, |f| {
-        f.calls("PATCH", &format!("/channels/{THREAD}"))
-            .into_iter()
-            .find(|c| c.body["name"] == "[working] Shared work")
-    });
+    let thread = open_in_web_thread(&hub, "shared-a", &work);
+    let web = Web::new(&hub);
+    open(&hub, "shared-b", &json!({ "thread": format!("web:{thread}"), "cwd": work }));
+    let before = web.room(&thread).unwrap();
+    assert_eq!(before["status"], "working");
+    assert_eq!(before["archived"], false);
     lane(&hub, "close", &json!({ "key": "shared-a", "note": "done" })).unwrap();
     let a = record(&hub, "shared-a");
     assert_eq!(
@@ -2912,31 +2745,23 @@ fn a_completed_lane_leaves_a_thread_another_lane_uses_open() {
             .contains("thread left open: 1 other"),
         "{a}"
     );
-    assert!(ending(&fake).is_empty(), "{:?}", ending(&fake));
+    let still_open = web.room(&thread).unwrap();
+    assert_eq!(still_open["status"], "working");
+    assert_eq!(still_open["archived"], false);
     // The last lane on the thread ends it.
     lane(&hub, "close", &json!({ "key": "shared-b", "note": "done" })).unwrap();
-    let done = fake.wait(WAIT, |f| {
-        let e = ending(f);
-        (!e.is_empty()).then_some(e)
-    });
-    assert_eq!(
-        done[0].body["name"], "[done] Shared work",
-        "{:?}",
-        done[0].body
-    );
-    assert_eq!(done[0].body["archived"], true, "{:?}", done[0].body);
+    let done = hub.until(WAIT, || web.room(&thread).filter(|r| r["status"] == "done"));
+    assert_eq!(done["title"], before["title"]);
+    assert_eq!(done["archived"], true, "{done}");
     hub.stop();
 }
 
-/// The lead delegates: an owner message in a watched channel, the lead's `lane.open` with
-/// `thread_from` that message and a worktree, the kickoff first in the thread and the lead's pointer
-/// in the channel, the lane's session in its worktree, reports and later owner messages in its
-/// thread, and a split opening a separate lane without changing the first lane's scope.
+/// Delegation from a web post starts the lane in its worktree and keeps the lead's reply in the
+/// source room. Another task from the lane thread starts a sibling without changing either scope.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
-    let fake = FakeDiscord::start();
-    let (mut hub, work) = lane_hub("");
+    let (mut hub, work) = question_hub();
     let repo = work.join("repo");
     let origin = work.join("origin.git");
     std::fs::create_dir_all(&repo).unwrap();
@@ -2950,26 +2775,13 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
     git(&repo, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
-    let token = hub.private_file("token", "fake-token");
-    fake.channel(CH, 0, None);
-    let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!(
-        "{config}[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{}",
-        work.display(),
-        fake.config(&token, OWNER, &[CH])
-    ));
-    start(&mut hub);
-    hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
-    });
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
     let lead_file = hub.json(&["lead", "status", "--json"])["session"]["session_file"].clone();
-    // The owner asks in the channel; the request reaches the lead. Its turn ends only after the
-    // lane is open, as a lead's turn that calls `lane.open` does.
+    let web = Web::new(&hub);
+    // The lead's turn ends only after it has opened the lane from the owner's post.
     std::fs::write(data(&hub).join("hold"), "fix the login bug").unwrap();
-    let asked = 800_000_000_000_000_101u64;
-    fake.say(FakeDiscord::message(CH, asked, OWNER, "fix the login bug"));
+    let asked = web.send(HOME, "fix the login bug");
     hub.until(WAIT, || {
         holds(&lead_file, "fix the login bug").then_some(())
     });
@@ -2978,18 +2790,19 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     let open_a = json!({
         "op": "lane.open", "key": "login-fix", "title": "Fix login",
         "brief": "Fix the login bug.", "checks": [{ "kind": "command", "argv": ["true"] }],
-        "thread_from": format!("discord:{CH}/{asked}"),
+        "thread_from": asked.message,
         "kickoff": "Fixing the login bug; done when the check true passes.",
         "cwd": repo, "worktree": { "path": wt_a, "branch": "lane-a", "base": "HEAD" },
     });
     let (text, err) = lead_tool(&mut b, &s, "l1", open_a);
     assert!(!err && text.contains("started"), "{text}");
-    let thread_a = asked.to_string();
-    let made = fake.calls("POST", &format!("/channels/{CH}/messages/{asked}/threads"));
-    assert_eq!(made.len(), 1, "one thread under the owner's message");
-    assert_eq!(made[0].body["name"], "[working] Fix login");
+    let thread_a = thread_of(asked.id);
+    let first = web.room(&thread_a).unwrap();
+    assert_eq!(first["parent"], HOME);
+    assert_eq!(first["title"], "Fix login");
+    assert_eq!(first["status"], "working");
     let a = record(&hub, "login-fix");
-    assert_eq!(a["thread"], format!("discord:{thread_a}"), "{a}");
+    assert_eq!(a["thread"], format!("web:{thread_a}"), "{a}");
     let wt_a_real = std::fs::canonicalize(&wt_a).unwrap();
     let header = std::fs::read_to_string(a["session_file"].as_str().unwrap()).unwrap();
     let header: Value = serde_json::from_str(header.lines().next().unwrap()).unwrap();
@@ -2998,25 +2811,13 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
         wt_a_real.display().to_string(),
         "the lane runs in its worktree"
     );
-    let kickoff = fake.bot_messages(&thread_a);
-    assert_eq!(
-        kickoff[0]["content"], "Fixing the login bug; done when the check true passes.",
-        "the kickoff line comes first"
-    );
-    // The lane owns the thread, so the lead's pointer stays visible in the channel.
+    let kickoff = web.lane_texts(&thread_a);
+    assert_eq!(kickoff, ["Fixing the login bug; done when the check true passes."]);
+    // The lane owns the thread; the lead's reply stays visible beside its source post.
     std::fs::write(data(&hub).join("release"), "").unwrap();
-    let answer = hub.until(WAIT, || {
-        fake.bot_messages(CH)
-            .into_iter()
-            .find(|m| m["content"] == "ok")
-    });
-    assert_eq!(answer["message_reference"]["message_id"], asked.to_string());
-    assert!(
-        fake.bot_messages(&thread_a)
-            .iter()
-            .all(|m| m["content"] != "ok"),
-        "the thread keeps only its kickoff until the lane reports"
-    );
+    let answer = web.answer_to(HOME, &asked, WAIT);
+    assert_eq!(answer["text"], "ok");
+    assert!(!web.posts(Some(&thread_a)).iter().any(|p| p["kind"] == "answer"));
     // A lane report reaches the thread.
     let (mut lb, _) = hello(&hub, &a);
     lb.lane_tool(
@@ -3025,34 +2826,21 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
         json!({ "op": "report", "kind": "stuck", "text": "the login test needs a fixture" }),
     );
     let posts = hub.until(WAIT, || {
-        let p = fake.bot_messages(&thread_a);
+        let p = web.lane_texts(&thread_a);
         (p.len() >= 2).then_some(p)
     });
     assert_eq!(
-        posts[1]["content"],
+        posts[1],
         "Lane update: the login test needs a fixture"
     );
     // An owner message in the thread reaches the lane, not the lead.
-    fake.say(FakeDiscord::message(
-        &thread_a,
-        800_000_000_000_000_102,
-        OWNER,
-        "also check logout",
-    ));
+    web.send(&thread_a, "also check logout");
     hub.until(WAIT, || {
         holds(&a["session_file"], "also check logout").then_some(())
     });
     assert!(!holds(&lead_file, "also check logout"));
-    // A split asked for in the thread goes to the lane, which reports it to the lead; the lead
-    // opens a second lane with a thread of its own (Discord nests no threads, so it sits beside
-    // the first in the channel).
-    let split = 800_000_000_000_000_103u64;
-    fake.say(FakeDiscord::message(
-        &thread_a,
-        split,
-        OWNER,
-        "do the session check in a new thread",
-    ));
+    // A task asked for in the thread goes to the lane, which reports it to the lead.
+    let split = web.send(&thread_a, "do the session check in a new thread");
     hub.until(WAIT, || {
         holds(&a["session_file"], "do the session check in a new thread").then_some(())
     });
@@ -3061,44 +2849,36 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
         "r2",
         &a["session_id"],
         json!({ "op": "report", "kind": "waiting",
-            "text": format!("split asked: session check, from discord:{thread_a}/{split}") }),
+            "text": format!("split asked: session check, from {}", split.message) }),
     );
     let wt_b = work.join("wt-b");
     let open_b = json!({
         "op": "lane.open", "key": "session-check", "title": "Check sessions",
         "brief": "Check sessions.", "checks": [{ "kind": "command", "argv": ["true"] }],
-        "thread_from": format!("discord:{thread_a}/{split}"),
+        "thread_from": split.message,
         "kickoff": "Checking sessions; done when the check true passes.",
         "cwd": repo, "worktree": { "path": wt_b, "branch": "lane-b", "base": "HEAD" },
     });
     let (text, err) = lead_tool(&mut b, &s, "l2", open_b);
     assert!(!err && text.contains("started"), "{text}");
     let bb = record(&hub, "session-check");
-    let thread_b = bb["thread"]
-        .as_str()
-        .unwrap()
-        .strip_prefix("discord:")
-        .unwrap()
-        .to_string();
+    let thread_b = thread_of(split.id);
     assert_ne!(thread_b, thread_a);
-    let beside = fake.calls("POST", &format!("/channels/{CH}/threads"));
-    assert_eq!(beside.len(), 1);
-    assert_eq!(beside[0].body["name"], "[working] Check sessions");
+    assert_eq!(bb["thread"], format!("web:{thread_b}"));
+    let beside = web.room(&thread_b).unwrap();
+    assert_eq!(beside["parent"], HOME);
+    assert_eq!(beside["title"], "Check sessions");
+    assert_eq!(beside["status"], "working");
     assert_eq!(
-        fake.bot_messages(&thread_b)[0]["content"],
-        "Checking sessions; done when the check true passes."
+        web.lane_texts(&thread_b),
+        ["Checking sessions; done when the check true passes."]
     );
     // The first lane keeps its scope.
     let a_now = record(&hub, "login-fix");
     for field in ["thread", "title", "session_id", "session_file", "state"] {
         assert_eq!(a_now[field], a[field], "{field}");
     }
-    fake.say(FakeDiscord::message(
-        &thread_b,
-        800_000_000_000_002_001,
-        OWNER,
-        "look at token expiry first",
-    ));
+    web.send(&thread_b, "look at token expiry first");
     hub.until(WAIT, || {
         holds(&bb["session_file"], "look at token expiry first").then_some(())
     });
@@ -3112,81 +2892,15 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
         let (text, err) = lead_tool(&mut b, &s, &format!("c{n}"), close);
         (!err).then_some(text)
     });
-    let done = fake.wait(WAIT, |f| {
-        f.calls("PATCH", &format!("/channels/{thread_a}"))
-            .into_iter()
-            .find(|c| c.body["name"] == "[done] Fix login")
-    });
-    assert_eq!(done.body["archived"], true, "{:?}", done.body);
-    assert!(
-        fake.calls("PATCH", &format!("/channels/{thread_b}"))
-            .iter()
-            .all(|c| c.body.get("archived").is_none()),
-        "the second lane's thread stays open"
+    let done = hub.until(WAIT, || web.room(&thread_a).filter(|r| r["status"] == "done"));
+    assert_eq!(done["title"], "Fix login");
+    assert_eq!(done["archived"], true, "{done}");
+    assert_eq!(
+        web.room(&thread_b).unwrap()["archived"],
+        false,
+        "the sibling stays open"
     );
     drop((b, lb));
-    hub.stop();
-}
-
-/// The lead's answer can be ready while `lane.open` is still making the thread from the request:
-/// the thread exists, the lane's record does not yet (on a worker it waits for a push). The
-/// answer stays in the channel and the kickoff comes first in the thread.
-#[test]
-fn an_answer_while_its_lane_thread_is_made_stays_in_the_channel() {
-    let fake = FakeDiscord::start();
-    let (mut hub, work) = lane_hub("");
-    let token = hub.private_file("token", "fake-token");
-    fake.channel(CH, 0, None);
-    let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!(
-        "{config}[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{}",
-        work.display(),
-        fake.config(&token, OWNER, &[CH])
-    ));
-    start(&mut hub);
-    hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
-    });
-    let (mut b, meta) = lead_bridge(&hub);
-    let lead_file = hub.json(&["lead", "status", "--json"])["session"]["session_file"].clone();
-    std::fs::write(data(&hub).join("hold"), "start the work").unwrap();
-    let asked = 800_000_000_000_000_101u64;
-    fake.say(FakeDiscord::message(CH, asked, OWNER, "start the work"));
-    hub.until(WAIT, || holds(&lead_file, "start the work").then_some(()));
-    // Discord makes the thread, but the open has no answer yet.
-    fake.hold_thread_starts(true);
-    let open = json!({
-        "op": "lane.open", "key": "work-1", "title": "Work", "brief": "Do the work.",
-        "checks": [{ "kind": "command", "argv": ["true"] }],
-        "thread_from": format!("discord:{CH}/{asked}"),
-        "kickoff": "Working; done when the check true passes.",
-        "cwd": work,
-    });
-    let session = meta["session"].clone();
-    let opening = std::thread::spawn(move || lead_tool(&mut b, &session, "l1", open));
-    let made = format!("/channels/{CH}/messages/{asked}/threads");
-    fake.wait(WAIT, |f| (!f.calls("POST", &made).is_empty()).then_some(()));
-    // Meanwhile the lead's turn ends with its answer.
-    std::fs::write(data(&hub).join("release"), "").unwrap();
-    let thread = asked.to_string();
-    let answer = fake.wait(WAIT, |f| {
-        let mut posted = f.bot_messages(CH);
-        posted.extend(f.bot_messages(&thread));
-        posted.into_iter().find(|m| m["content"] == "ok")
-    });
-    fake.hold_thread_starts(false);
-    let (text, err) = opening.join().unwrap();
-    assert!(!err && text.contains("started"), "{text}");
-    assert_eq!(
-        answer["channel_id"], CH,
-        "the lead's pointer stays in the channel"
-    );
-    assert_eq!(answer["message_reference"]["message_id"], thread);
-    let first = fake.wait(WAIT, |f| f.bot_messages(&thread).first().cloned());
-    assert_eq!(
-        first["content"], "Working; done when the check true passes.",
-        "the kickoff comes first in the lane's thread"
-    );
     hub.stop();
 }
 

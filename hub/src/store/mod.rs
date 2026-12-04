@@ -2,6 +2,7 @@
 //! single writer thread that takes typed requests and batches them into one transaction, and a small
 //! pool of read-only connections.
 
+pub(crate) mod alerts;
 pub(crate) mod coord;
 pub(crate) mod host;
 pub(crate) mod lanes;

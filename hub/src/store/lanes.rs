@@ -94,6 +94,8 @@ pub(crate) enum LaneWrite {
         request_id: String,
         digest: String,
         key: String,
+        /// Browser opens reserve before creating a thread or lane; never replace another claim.
+        reserve: bool,
     },
     DedupeOutcome {
         request_id: String,
@@ -250,12 +252,17 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
             request_id,
             digest,
             key,
+            reserve,
         } => {
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT OR IGNORE INTO open_dedupe (request_id, digest, key, created_ms) VALUES (?1, ?2, ?3, ?4)",
                 params![request_id, digest, key, now],
             )?;
-            LaneDone::Done
+            if *reserve && inserted == 0 {
+                LaneDone::Refused("this open request was already reserved".into())
+            } else {
+                LaneDone::Done
+            }
         }
         LaneWrite::DedupeOutcome {
             request_id,
@@ -357,16 +364,32 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
             state,
             thread,
         } => {
-            tx.execute(
-                "INSERT INTO thread_journal (source, lane, parent, operation, state, thread, at_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-                 ON CONFLICT (source) DO UPDATE SET state = excluded.state, thread = excluded.thread",
-                params![source, lane, parent, operation, state, thread, now],
-            )?;
-            LaneDone::Done
+            let changed = if state == "pending" {
+                tx.execute(
+                    "INSERT INTO thread_journal (source, lane, parent, operation, state, thread, at_ms) \
+                     SELECT ?1, ?2, ?3, ?4, 'pending', NULL, ?5 \
+                     WHERE NOT EXISTS (SELECT 1 FROM thread_journal WHERE source = ?1 OR lane = ?2)",
+                    params![source, lane, parent, operation, now],
+                )?
+            } else {
+                tx.execute(
+                    "UPDATE thread_journal SET state = ?5, thread = ?6 \
+                     WHERE source = ?1 AND lane = ?2 AND parent = ?3 AND operation = ?4 \
+                       AND state = 'pending'",
+                    params![source, lane, parent, operation, state, thread],
+                )?
+            };
+            if changed == 0 {
+                LaneDone::Refused("that source post or lane already has a thread creation".into())
+            } else {
+                LaneDone::Done
+            }
         }
         LaneWrite::JournalDrop { source } => {
-            tx.execute("DELETE FROM thread_journal WHERE source = ?1", [source])?;
+            tx.execute(
+                "DELETE FROM thread_journal WHERE source = ?1 AND state = 'pending'",
+                [source],
+            )?;
             LaneDone::Done
         }
     })
@@ -448,6 +471,13 @@ impl Reads {
             "SELECT {LANE_COLUMNS} FROM lanes {filter} ORDER BY COALESCE(thread, ''), key"
         ))?;
         stmt.query_map([], lane_row)?.collect()
+    }
+
+    /// Page by the stable primary key, not the volatile order or offset of the live board.
+    pub(crate) fn web_lane_page(&self, archived: bool, after: &str, limit: u32) -> rusqlite::Result<Vec<LaneRow>> {
+        let filter = if archived { "state = 'closed'" } else { "state != 'closed'" };
+        let sql = format!("SELECT {LANE_COLUMNS} FROM lanes WHERE key > ?1 AND {filter} ORDER BY key LIMIT ?2");
+        self.0.prepare_cached(&sql)?.query_map(params![after, limit], lane_row)?.collect()
     }
 
     /// Records of the lanes whose run holds this session handle, in [`Self::lanes`] order. Served

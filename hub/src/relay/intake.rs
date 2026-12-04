@@ -43,7 +43,7 @@ pub(crate) struct Health {
     /// The catch-up read owed for this connection finished.
     pub(crate) caught_up: bool,
     pub(crate) buttons: bool,
-    /// Followed Discord threads; remembered Slack threads.
+    /// Remembered reply threads, for relays that track them.
     pub(crate) followed_threads: usize,
     pub(crate) last_event_ms: Option<i64>,
     pub(crate) last_error: Option<String>,

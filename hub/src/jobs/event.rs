@@ -895,10 +895,7 @@ mod tests {
 
     #[test]
     fn hub_posts_reach_the_home_room_only_when_asked() {
-        let config = crate::config::parse(
-            "[discord]\nowner = \"100000000000000001\"\nchannels = [\"100000000000000010\"]\n",
-        )
-        .unwrap();
+        let config = crate::config::parse("").unwrap();
         let alert = || {
             Emit::new(EventKind::LaneAlert, Severity::Warning, true, "l")
                 .with("lane", "l")

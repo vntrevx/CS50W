@@ -4,7 +4,7 @@
 //! devices, extended headers, absolute names and `..` are refused, and the archive is bounded.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -49,17 +49,15 @@ fn entry_path(header: &[u8; BLOCK]) -> Result<Option<PathBuf>, String> {
 
 /// An octal header field.
 fn octal(header: &[u8; BLOCK], range: std::ops::Range<usize>) -> Result<u64, String> {
-    let bytes = header.get(range).unwrap_or_default();
-    let text: String = bytes
-        .iter()
-        .take_while(|b| **b != 0 && **b != b' ')
-        .map(|b| char::from(*b))
-        .collect();
-    let text = text.trim_start();
+    let malformed = || "the public archive has a malformed header".to_string();
+    let bytes = header.get(range).ok_or_else(malformed)?;
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| malformed())?
+        .trim_matches(['\0', ' ']);
     if text.is_empty() {
         return Ok(0);
     }
-    u64::from_str_radix(text, 8).map_err(|_| "the public archive has a malformed header".into())
+    u64::from_str_radix(text, 8).map_err(|_| malformed())
 }
 
 /// The header checksum: the unsigned sum of its bytes with the checksum field read as spaces.
@@ -82,9 +80,15 @@ fn read_block(input: &mut impl Read, block: &mut [u8; BLOCK]) -> Result<(), Stri
 /// Unpacks the archive at `archive` into the new folder `dest` (0700, files 0600): every regular
 /// file and folder, refusing anything else. `dest` must hold `index.html` afterwards.
 pub(crate) fn unpack(archive: &Path, dest: &Path) -> Result<(), String> {
-    let mut input = File::open(archive)
+    let file = File::open(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
+    let length = file
+        .metadata()
         .map_err(|e| format!("{}: {e}", archive.display()))?
-        .take(PUBLIC_MAX + 1);
+        .len();
+    if length > PUBLIC_MAX || !length.is_multiple_of(BLOCK as u64) {
+        return Err("the public archive is too large or is not block-aligned".into());
+    }
+    let mut input = BufReader::new(file.take(length));
     DirBuilder::new()
         .mode(0o700)
         .create(dest)
@@ -94,6 +98,22 @@ pub(crate) fn unpack(archive: &Path, dest: &Path) -> Result<(), String> {
     loop {
         read_block(&mut input, &mut header)?;
         if header.iter().all(|b| *b == 0) {
+            // Ustar ends with two zero blocks; any record padding after that must also be zero.
+            read_block(&mut input, &mut header)?;
+            if header.iter().any(|b| *b != 0) {
+                return Err("the public archive has an invalid end marker".into());
+            }
+            loop {
+                let n = input
+                    .read(&mut header)
+                    .map_err(|e| format!("{}: {e}", archive.display()))?;
+                if n == 0 {
+                    break;
+                }
+                if header.iter().take(n).any(|b| *b != 0) {
+                    return Err("the public archive has data after its end marker".into());
+                }
+            }
             break;
         }
         entries += 1;
@@ -107,14 +127,13 @@ pub(crate) fn unpack(archive: &Path, dest: &Path) -> Result<(), String> {
         let kind = header.get(156).copied().unwrap_or_default();
         let path = entry_path(&header)?;
         match (kind, path) {
-            (b'5', None) => {}
-            (b'5', Some(path)) => {
+            (b'5', None) if size == 0 => {}
+            (b'5', Some(path)) if size == 0 => {
                 let dir = dest.join(path);
-                match DirBuilder::new().mode(0o700).create(&dir) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
-                    Err(e) => return Err(format!("{}: {e}", dir.display())),
-                }
+                DirBuilder::new()
+                    .mode(0o700)
+                    .create(&dir)
+                    .map_err(|e| format!("{}: {e}", dir.display()))?;
             }
             (b'0' | 0, Some(path)) => {
                 let file = dest.join(&path);
@@ -144,8 +163,9 @@ pub(crate) fn unpack(archive: &Path, dest: &Path) -> Result<(), String> {
             }
         }
     }
-    if !dest.join(INDEX).is_file() {
-        return Err(format!("the public archive has no {INDEX}"));
+    let index = dest.join(INDEX);
+    if !fs::metadata(index).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+        return Err(format!("the public archive has no {INDEX} or it is empty"));
     }
     Ok(())
 }
@@ -153,6 +173,10 @@ pub(crate) fn unpack(archive: &Path, dest: &Path) -> Result<(), String> {
 /// SHA-256 over every file under `dir` in name order: its relative path, a NUL, its length and its
 /// bytes. Folders count only through the files they hold; anything else fails.
 pub(crate) fn tree_digest(dir: &Path) -> Result<String, String> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a public directory", dir.display()));
+    }
     fn walk(dir: &Path, base: &Path, ctx: &mut ring::digest::Context) -> Result<(), String> {
         let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
         let mut entries: Vec<_> = fs::read_dir(dir)
@@ -281,5 +305,25 @@ mod tests {
         bytes[0] = b'j';
         std::fs::write(&tar, bytes).unwrap();
         assert!(unpack(&tar, &dir.join("out-sum")).unwrap_err().contains("checksum"));
+    }
+
+    #[test]
+    fn archive_requires_a_complete_end_marker_and_refuses_trailing_entries() {
+        let dir = scratch("public-end");
+        let complete = archive(&[("index.html", b'0', b"<html>")]);
+        let mut truncated = complete.clone();
+        truncated.truncate(truncated.len() - BLOCK);
+        let mut followed_by_more = complete;
+        followed_by_more.extend(archive(&[("later.js", b'0', b"run()")]));
+
+        for (name, bytes, why) in [
+            ("truncated", truncated, "ends inside"),
+            ("trailing", followed_by_more, "data after its end marker"),
+        ] {
+            let tar = dir.join(format!("{name}.tar"));
+            std::fs::write(&tar, bytes).unwrap();
+            let err = unpack(&tar, &dir.join(name)).unwrap_err();
+            assert!(err.contains(why), "{err}");
+        }
     }
 }

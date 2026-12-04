@@ -71,17 +71,16 @@ impl Web {
             .ok()
             .filter(|id| *id > 0)
             .ok_or((false, format!("'{message}' is not a web post ID")))?;
-        let source = self
+        let source_room = self
             .store
-            .read(move |r| r.web_post(id))
+            .read(move |r| r.web_owner_post_room(id))
             .await
             .map_err(|e| (false, e.to_string()))?
-            .filter(|p| p.kind == "owner")
             .ok_or((false, "the source is not an owner message".to_string()))?;
-        if source.room != room {
+        if source_room != room {
             return Err((
                 false,
-                format!("the source message is in {}, not in {room}", source.room),
+                format!("the source message is in {source_room}, not in {room}"),
             ));
         }
         let parent = if room.starts_with(THREAD_PREFIX) {

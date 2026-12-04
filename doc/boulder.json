@@ -1,0 +1,16 @@
+{
+  "schema_version": 2,
+  "active_work_id": "web-parity",
+  "works": {
+    "web-parity": {
+      "work_id": "web-parity",
+      "active_plan": "doc/plans/web-parity.md",
+      "plan_name": "web-parity",
+      "session_ids": [
+        "omp:01a23b6e-9041-704e-8c7e-09c17bf90ecb"
+      ],
+      "status": "blocked",
+      "worktree_path": null
+    }
+  }
+}

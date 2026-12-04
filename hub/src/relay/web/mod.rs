@@ -1,9 +1,11 @@
 //! Durable, owner-authenticated browser rooms. A persisted owner post is the intake work item;
 //! the notification only reduces latency. Retries reconcile on the request ID in SQLite.
+pub(crate) mod away;
 mod delivery;
 pub(crate) mod form;
 pub(crate) mod questions;
 mod threads;
+mod uploads;
 pub(crate) use delivery::run;
 
 use super::intake::Shared;
@@ -19,18 +21,20 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 
 pub(crate) const NAME: &str = "web";
 const TEXT_MAX: usize = 65_536;
 const PAGE_MAX: usize = 200;
 const FILE_CHUNK: i64 = 512 * 1024;
+const CONCURRENT_UPLOADS: usize = 4;
 
 pub(crate) struct Web {
     store: Store,
     config: watch::Receiver<Arc<Config>>,
     pub(crate) shared: Arc<Shared>,
     wake: Notify,
+    upload_slots: Semaphore,
 }
 
 #[derive(Debug)]
@@ -74,11 +78,43 @@ fn params<T: DeserializeOwned>(v: &Value) -> Result<T, WebError> {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Send {
-    room: String,
-    text: String,
-    request_id: String,
-    reply_to: Option<i64>,
+struct Send<'a> {
+    room: &'a str,
+    text: &'a str,
+    request_id: &'a str,
+    #[serde(borrow)]
+    reply_to: Option<ReplyTo<'a>>,
+    #[serde(borrow, default)]
+    files: Vec<uploads::Upload<'a>>,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReplyTo<'a> {
+    Reference(&'a str),
+    Id(i64),
+}
+
+fn reply_id(room: &str, reference: &str) -> Option<i64> {
+    let (target_room, id) = reference.strip_prefix("web:")?.split_once('/')?;
+    if target_room != room
+        || id.is_empty()
+        || id.len() > 19
+        || id.starts_with('0')
+        || !id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    id.parse().ok()
+}
+
+impl ReplyTo<'_> {
+    fn in_room(self, room: &str) -> Result<i64, WebError> {
+        match self {
+            Self::Id(id) => Some(id).filter(|id| *id > 0),
+            Self::Reference(reference) => reply_id(room, reference),
+        }
+        .ok_or_else(|| WebError::bad("reply target must be in this room"))
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +134,8 @@ struct Read {
 #[serde(deny_unknown_fields)]
 struct Room {
     room: String,
+    reason: String,
+    position: i64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,14 +159,28 @@ pub(crate) struct Post {
     pub(crate) files: Vec<attach::File>,
 }
 
-async fn insert(store: &Store, p: NewPost) -> Result<(i64, bool), WebError> {
-    match store.web(WebWrite::Post(Box::new(p))).await? {
+async fn insert(store: &Store, write: WebWrite) -> Result<(i64, bool), WebError> {
+    match store.web(write).await? {
         WebDone::Posted { id, duplicate } => Ok((id, duplicate)),
         WebDone::Refused(why) => Err(WebError::refused(why)),
+        WebDone::InvalidReply => Err(WebError::bad("reply target must be in this room")),
         _ => Err(WebError::internal("unexpected post receipt")),
     }
 }
 pub(crate) async fn post(store: &Store, p: Post) -> Result<i64, String> {
+    post_with_category(store, p, None).await
+}
+
+/// Operations notices retain a safe category separate from their conversation text.
+pub(crate) async fn ops_post(store: &Store, p: Post, category: &'static str) -> Result<i64, String> {
+    post_with_category(store, p, Some(category)).await
+}
+
+async fn post_with_category(
+    store: &Store,
+    p: Post,
+    category: Option<&'static str>,
+) -> Result<i64, String> {
     room_name(&p.room).map_err(|e| e.message)?;
     let row = NewPost {
         room: p.room,
@@ -147,7 +199,12 @@ pub(crate) async fn post(store: &Store, p: Post) -> Result<i64, String> {
             .collect(),
         question: None,
     };
-    insert(store, row)
+    let post = Box::new(row);
+    let write = match category {
+        Some(category) => WebWrite::OpsPost { post, category },
+        None => WebWrite::Post(post),
+    };
+    insert(store, write)
         .await
         .map(|(id, _)| id)
         .map_err(|e| e.message)
@@ -167,7 +224,7 @@ fn view(p: PostRow) -> Value {
         "id":p.id, "room":p.room, "kind":p.kind, "message":format!("web:{}/{}",p.room,p.id),
         "lane":p.lane, "title":p.title, "thread":p.thread, "text":p.text,
         "created_ms":p.created_ms, "files":p.files, "question":question,
-        "mark":p.mark, "read":p.read, "reply_to":p.reply_to,
+        "mark":p.mark, "read":p.read, "reply_to":p.reply_to, "request_id":p.request_id,
     })
 }
 impl Web {
@@ -177,47 +234,78 @@ impl Web {
             config,
             shared: Arc::new(Shared::default()),
             wake: Notify::new(),
+            upload_slots: Semaphore::new(CONCURRENT_UPLOADS),
         })
     }
-    async fn send(&self, p: Send) -> Result<Value, WebError> {
-        room_name(&p.room)?;
-        if p.text.trim().is_empty()
-            || p.text.len() > TEXT_MAX
+    async fn send(&self, raw: &Value) -> Result<Value, WebError> {
+        if raw["files"]
+            .as_array()
+            .is_some_and(|files| files.len() > uploads::COUNT_MAX)
+        {
+            return Err(WebError::bad("attach at most four files"));
+        }
+        let p = Send::deserialize(raw).map_err(|_| WebError::bad("invalid web.send fields"))?;
+        room_name(p.room)?;
+        if p.text.len() > TEXT_MAX
             || p.request_id.is_empty()
             || p.request_id.len() > 128
             || p.request_id.chars().any(char::is_control)
         {
-            return Err(WebError::bad(
-                "expected message text and a bounded request ID",
-            ));
+            return Err(WebError::bad("message text or request ID exceeds its bounds"));
         }
-        let reply_to = if let Some(id) = p.reply_to {
-            let target = self.store.read(move |r| r.web_post(id)).await?;
-            if !target.is_some_and(|t| t.room == p.room) {
-                return Err(WebError::bad("reply target must be in this room"));
-            }
-            Some(format!("web:{}/{id}", p.room))
-        } else {
+        let reply_id = p.reply_to.map(|reply| reply.in_room(p.room)).transpose()?;
+        if p.text.trim().is_empty() && p.files.is_empty() && reply_id.is_none() {
+            return Err(WebError::bad("expected message text, files, or a reply"));
+        }
+        let _upload_slot = if p.files.is_empty() {
             None
+        } else {
+            Some(self.upload_slots.try_acquire().map_err(|_| {
+                WebError::refused("web upload intake is busy; no message was sent")
+            })?)
         };
-        let digest = crate::config::sha256_hex(
-            &serde_json::to_vec(&(&p.room, &p.text, p.reply_to)).map_err(WebError::internal)?,
-        );
+        let files = uploads::validate(p.files)?;
+        // Keep the original digest for existing text-only requests, including legacy numeric replies.
+        let identity = if files.is_empty() {
+            serde_json::to_vec(&(p.room, p.text, reply_id))
+        } else {
+            let hashes: Vec<_> = files
+                .iter()
+                .map(|(name, mime, bytes)| (name, mime, crate::config::sha256_hex(bytes)))
+                .collect();
+            serde_json::to_vec(&(p.room, p.text, reply_id, hashes))
+        }
+        .map_err(WebError::internal)?;
         let row = NewPost {
-            room: p.room.clone(),
+            room: p.room.into(),
             kind: "owner".into(),
             lane: None,
             thread: None,
             title: None,
-            text: mask_all(&p.text),
+            text: mask_all(p.text),
             seed: format!("send:{}", p.request_id),
-            reply_to,
-            digest: Some(digest),
+            reply_to: reply_id.map(|id| format!("web:{}/{id}", p.room)),
+            digest: Some(crate::config::sha256_hex(&identity)),
             question: None,
-            files: vec![],
+            files,
         };
-        let (id, duplicate) = insert(&self.store, row).await?;
-        self.wake.notify_one();
+        let (away_ms, language) = {
+            let config = self.config.borrow();
+            (crate::jobs::duration_ms(config.web.away), config.hub.language)
+        };
+        let (id, duplicate) = insert(
+            &self.store,
+            WebWrite::OwnerPost {
+                post: Box::new(row),
+                reply_id,
+                away_ms,
+                language,
+            },
+        )
+        .await?;
+        if !duplicate {
+            self.wake.notify_one();
+        }
         Ok(
             json!({"id":id,"message":format!("web:{}/{id}",p.room),"room":p.room,"duplicate":duplicate}),
         )
@@ -278,7 +366,7 @@ impl Web {
         raw: &Value,
     ) -> Result<Value, WebError> {
         match name {
-            method::WEB_SEND => self.send(params(raw)?).await,
+            method::WEB_SEND => self.send(raw).await,
             method::WEB_POSTS => self.posts(params(raw)?).await,
             method::WEB_ROOMS => {
                 let _: Empty = params(raw)?;
@@ -288,15 +376,18 @@ impl Web {
                     .await?;
                 let held: HashMap<_, _> = positions
                     .into_iter()
-                    .filter_map(|p| p.held.map(|reason| (p.room, reason)))
+                    .filter_map(|p| p.held.map(|reason| (p.room, (reason, p.position))))
                     .collect();
                 let rooms: Vec<_> = rooms
                     .into_iter()
                     .map(|r| {
+                        let hold = held.get(&r.room);
                         json!({
                             "room":r.room, "kind":r.kind, "title":r.title, "parent":r.parent,
                             "status":r.status, "archived":r.archived, "unread":r.unread,
-                            "last_ms":r.last_ms, "last_id":r.last_id, "held":held.get(&r.room),
+                            "last_ms":r.last_ms, "last_id":r.last_id,
+                            "held":hold.map(|(reason, _)| reason),
+                            "hold_position":hold.map(|(_, position)| *position),
                         })
                     })
                     .collect();
@@ -339,15 +430,30 @@ impl Web {
                 )
             }
             method::WEB_RELEASE => {
+                use crate::store::relay::{RelayDone, RelayWrite};
+
                 let p: Room = params(raw)?;
                 room_name(&p.room)?;
-                self.store
-                    .relay(crate::store::relay::RelayWrite::Hold {
+                match self
+                    .store
+                    .relay(RelayWrite::ReleaseHold {
                         relay: NAME.into(),
                         room: p.room,
-                        reason: None,
+                        reason: p.reason,
+                        position: p.position,
                     })
-                    .await?;
+                    .await?
+                {
+                    RelayDone::HoldReleased(true) => {}
+                    RelayDone::HoldReleased(false) => {
+                        return Err(WebError::refused("the room hold changed; refresh the rooms"));
+                    }
+                    other => {
+                        return Err(WebError::internal(format!(
+                            "unexpected store answer {other:?}"
+                        )));
+                    }
+                }
                 self.shared.kick.notify_one();
                 Ok(json!({}))
             }

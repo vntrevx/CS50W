@@ -254,6 +254,35 @@ fn a_release_is_signed_under_the_forks_names_and_its_package_installs_offline() 
     );
     assert_eq!(tar, "./ ./assets/ ./assets/app.js ./index.html");
 
+    // Exercise the published script with its pinned key, not the caller's conflicting key.
+    let bootstrap = || {
+        Command::new("sh")
+            .arg(folder.join("install.sh"))
+            .arg(&folder)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", root.join("home"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("CATALY_RELEASE_KEY", "0".repeat(64))
+            .output()
+            .unwrap()
+    };
+    let out = bootstrap();
+    assert!(out.status.success(), "{out:?}");
+    let installed = root.join("home/.local/share/cataly-web/current/cataly");
+    assert_eq!(std::fs::read(&installed).unwrap(), std::fs::read(&bin).unwrap());
+
+    // An older or failed installed CLI that cannot answer preflight must block replacement.
+    let no_preflight = b"#!/bin/sh\nexit 2\n";
+    write_mode(&installed, no_preflight, 0o755);
+    let out = bootstrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("nothing was installed (preflight exited 2)"),
+        "{out:?}"
+    );
+    assert_eq!(std::fs::read(&installed).unwrap(), no_preflight);
+
     // The package is private and scoped, and installs from the file with the registry unused.
     let package = format!("cataly-web-linux-x64-{V}.tgz");
     let manifest = sh(

@@ -131,10 +131,38 @@ impl Endpoint {
         if authority.contains('/') || authority.is_empty() {
             return Err("api_base must be a scheme and host only".into());
         }
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse().map_err(|_| "invalid port".to_string())?),
-            None => (authority, if tls { 443 } else { 80 }),
+        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+            let (ip, tail) = v6.split_once(']').ok_or("invalid IPv6 host")?;
+            ip.parse::<std::net::Ipv6Addr>()
+                .map_err(|_| "invalid IPv6 host")?;
+            let host = authority.strip_suffix(tail).ok_or("invalid IPv6 host")?;
+            let port = if tail.is_empty() {
+                None
+            } else {
+                Some(tail.strip_prefix(':').ok_or("invalid host")?)
+            };
+            (host, port)
+        } else {
+            let (host, port) = authority
+                .rsplit_once(':')
+                .map_or((authority, None), |(host, port)| (host, Some(port)));
+            if host.is_empty()
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                return Err(
+                    "api_base must carry a host without credentials, query or fragment".into(),
+                );
+            }
+            (host, port)
         };
+        let port = port.map_or(Ok(if tls { 443 } else { 80 }), |port| {
+            port.parse::<u16>().map_err(|_| "invalid port".to_string())
+        })?;
+        if port == 0 {
+            return Err("invalid port".into());
+        }
         if !tls && !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
             return Err("plain http is allowed only for a loopback host".into());
         }
@@ -201,6 +229,15 @@ mod tests {
         assert_eq!(e.url("/v1/x"), "https://api.openai.com:443/v1/x");
         assert!(Endpoint::parse("http://example.com").is_err());
         assert_eq!(Endpoint::parse("http://127.0.0.1:9").unwrap().port, 9);
+        for unsafe_base in [
+            "https://user@localhost",
+            "https://localhost?api_key=secret",
+            "https://localhost#fragment",
+            "https://localhost\\@other",
+            "https://localhost:0",
+        ] {
+            assert!(Endpoint::parse(unsafe_base).is_err(), "{unsafe_base}");
+        }
         assert!(matches!(classify("{}"), LinkEvent::Malformed));
         assert!(matches!(classify("nope"), LinkEvent::Malformed));
         assert!(matches!(classify(r#"{"type":"x"}"#), LinkEvent::Event(_)));

@@ -1,5 +1,6 @@
 //! The owner panel reads live hub state; alert delivery is durable and rate-limited per destination.
 
+mod alerts;
 pub(crate) mod render;
 pub(crate) mod voice;
 
@@ -261,6 +262,7 @@ impl Turn<'_> {
                 Language::English => "Alert resolved",
             };
             self.notice(
+                "resolution",
                 title,
                 &alert.title,
                 format!("ops:{}:resolved:{}:{}", self.dest, key, alert.opened_ms),
@@ -274,23 +276,25 @@ impl Turn<'_> {
 
     async fn notice(
         &self,
+        category: &'static str,
         title: &str,
         text: &str,
         seed: String,
         reply_to: Option<String>,
     ) -> Result<i64, String> {
-        web::post(
+        web::ops_post(
             self.store,
             web::Post {
                 room: self.room.into(),
                 kind: "notice",
                 lane: None,
-                title: Some(crate::sys::secrets::mask_all(title)),
-                text: crate::sys::secrets::mask_all(text),
+                title: Some(title.into()),
+                text: text.into(),
                 seed,
                 reply_to,
                 files: Vec::new(),
             },
+            category,
         )
         .await
     }
@@ -313,7 +317,7 @@ impl Turn<'_> {
         {
             return Ok(None);
         }
-        let id = self.notice(title, detail, seed.into(), None).await?;
+        let id = self.notice(kind.name(), title, detail, seed.into(), None).await?;
         state.posted.insert(kind.name().into(), self.now);
         Ok(Some(id.to_string()))
     }
@@ -500,12 +504,12 @@ async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn)
         max_sessions: limits.max_sessions,
         state,
     };
-    let read = ctx
+    let limits = ctx
         .omp
         .usage
-        .read(ctx.omp.path().as_deref(), config.limits.cache, false)
-        .await;
-    let limits = read.snapshot.map(|s| worst_per_provider(&s.usage.limits));
+        .last()
+        .filter(|_| config.limits.enabled)
+        .map(|s| worst_per_provider(&s.usage.limits));
     let issues = jobs
         .iter()
         .filter(|j| j.error_streak > 0 || j.needs_ack)

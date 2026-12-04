@@ -172,6 +172,12 @@ pub(crate) struct Record {
     pub(crate) last_block: Option<(String, Vec<usize>)>,
     /// An in-doubt lead-to-lane delivery fences the lane's inbox (EVR req. 62).
     pub(crate) doubt: Option<String>,
+    /// Last explicit owner check for this run; cleared when repair or a reopen begins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) web_checks: Vec<super::checks::Outcome>,
+    /// A bounded, already masked assistant-text excerpt from the closed writer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) web_output: Vec<String>,
     pub(crate) watch: Watch,
     /// Final spend reading of the run: tokens and cost (WS req. 29).
     pub(crate) spend: Option<(f64, f64)>,
@@ -201,8 +207,7 @@ impl Record {
         crate::worker::Place::of(self.worker.as_deref())
     }
 
-    /// The lane's Discord room, where the owner follows it: its thread, else the room of the
-    /// message it started from. `None` for a lane with neither, or one from Telegram or Slack.
+    /// The lane's web thread, else the room of the originating web post, if any.
     pub(crate) fn room(&self) -> Option<&str> {
         self.thread
             .as_deref()
@@ -263,6 +268,9 @@ pub(crate) struct Worktree {
     pub(crate) path: String,
     pub(crate) branch: String,
     pub(crate) base: String,
+    /// Pins the checkout's configured remote across an offline browser queue, without storing URL credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) remote_origin_sha256: Option<String>,
 }
 
 /// An open that passed every check: the parts the record is built from.
@@ -450,7 +458,7 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
         && !origin_ok(o)
     {
         return Err(format!(
-            "origin '{o}' is not a Discord, Telegram or Slack message reference"
+            "origin '{o}' is not a web, Telegram or Slack message reference"
         ));
     }
     let model = input

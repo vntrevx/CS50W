@@ -8,6 +8,7 @@
 mod lead_watch;
 pub(crate) mod peer;
 mod queue;
+mod reply;
 mod websocket;
 
 use std::io;
@@ -37,6 +38,7 @@ use crate::{access, hub, pair, web};
 use lead_watch::{LeadWatch, Subscription};
 use peer::{Proof, Source};
 use queue::{Queue, Queued, RESPONSE_QUEUE};
+use reply::Projection;
 use websocket::{CloseFrame, Message, WebSocket};
 
 pub enum Mode {
@@ -303,7 +305,7 @@ async fn session(mut ws: WebSocket, bridge: Arc<Bridge>, source: Source, browser
                         // shared queue, which bounds its pages by bytes too.
                         let (follow_out, follow_lines) = mpsc::channel(1);
                         let follow = follow(request.id, request.params, follow_out);
-                        let forward = out.clone().forward(follow_lines);
+                        let forward = reply::forward_follow(request.id, follow_lines, out.clone());
                         in_flight.spawn(async move {
                             tokio::join!(follow, forward);
                         });
@@ -363,7 +365,7 @@ async fn hello(ws: &mut WebSocket, bridge: &Bridge, source: Source, browser: boo
     }
 }
 
-/// Runs one request against the hub, projecting only the gate-local status method.
+/// Runs one browser request and projects any owner-only fields before queueing its replies.
 async fn relay(socket: PathBuf, request: Request, out: Queue) {
     if request.method == LEAD_STATUS {
         let id = request.id;
@@ -383,12 +385,14 @@ async fn relay(socket: PathBuf, request: Request, out: Queue) {
     }
 
     let id = request.id;
+    let projection = Projection::for_request(&request);
     let result = async {
         let mut lines = hub::connect(&socket, &request).await?;
         // The hub has the request now; a long stream need not keep its params.
         drop(request);
         loop {
             let (line, end) = lines.next_reply(id).await?;
+            let line = projection.line(line).map_err(hub::CallError::Proto)?;
             // If the queue is full, leave the remaining stream on the hub socket.
             if !out.send(line).await || end {
                 return Ok::<(), hub::CallError>(());

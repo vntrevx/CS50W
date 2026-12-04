@@ -1,16 +1,24 @@
 //! The normal Cataly CLI plus an authenticated web gateway inside the hub runtime.
 use std::process::ExitCode;
 
-const WEB_USAGE: &str = "Usage: cataly-web [web [--local | --login LOGIN] --web-dir DIR [--listen LOOPBACK:PORT]]
-       cataly-web pair
-       cataly-web help
-
-With no arguments, serve the adjacent public/ directory at http://127.0.0.1:7778/.
-Use `help` for hub, session, and worker commands.";
+const WEB_USAGE: &str = "Cataly Web
+  cataly-web                         Serve the adjacent public/ at http://127.0.0.1:7778/
+  cataly-web web --local --web-dir DIR [--listen LOOPBACK:PORT]
+  cataly-web web --login TAILSCALE_LOGIN --web-dir DIR [--listen LOOPBACK:PORT]
+  cataly-web pair                    Issue a token on the host for a remote browser
+  cataly-web doctor [--json]         Check this installation without starting a session
+  cataly-web setup --help            Configure the web inbox and Lead
+  cataly-web status --install        Check a managed installation
+  cataly-web update --help           Update a managed installation
+  cataly-web rollback --help         Return to its previous compatible release";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let flags: Vec<String> = match args.next().as_deref() {
+        Some("--help" | "-h" | "help") if args.len() == 0 => {
+            println!("{WEB_USAGE}\n");
+            return cataly::run();
+        }
         Some("pair") if args.len() == 0 => return gate::issue_pairing_token(),
         Some("web") if args.len() > 0 => {
             let flags: Vec<String> = args.collect();

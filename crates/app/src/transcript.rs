@@ -2,13 +2,14 @@
 //! read again, a reconnect or a receipt racing its own post never shows a message twice. Two
 //! rows have no post yet: the request this browser is sending, and the Lead's draft.
 
-use crate::ops::{Mark, Post, PostKind, QuestionState};
+use crate::ops::{Mark, Post, PostKind, PostRef, QuestionState};
 use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use web_sys::wasm_bindgen::{JsCast, JsValue, closure::Closure};
-use web_sys::{Document, Element, Event, Text};
+use web_sys::{Document, Element, Event, HtmlElement, Text};
 
 /// Post rows kept in the page; older ones are read again on request.
 pub(crate) const MAX_ROWS: usize = 300;
@@ -67,6 +68,28 @@ struct Row {
     /// Changes whenever anything the row shows changes.
     digest: u64,
     node: Node,
+    meta: Option<PostMeta>,
+    backlinks: Vec<i64>,
+}
+
+struct PostMeta {
+    reference: PostRef,
+    request_id: Option<String>,
+    source: Option<PostRef>,
+    open_question: Option<String>,
+}
+
+impl From<&Post> for PostMeta {
+    fn from(post: &Post) -> Self {
+        Self {
+            reference: PostRef { room: post.room.clone(), id: post.id },
+            request_id: post.request_id.clone(),
+            source: post.reply_to.as_deref().and_then(PostRef::parse),
+            open_question: post.question.as_ref()
+                .filter(|question| question.state == QuestionState::Open)
+                .map(|question| question.id.clone()),
+        }
+    }
 }
 
 enum Node {
@@ -100,6 +123,8 @@ pub(crate) struct Transcript {
     live: bool,
     /// The Lead is idle: a settled draft without its answer post is not kept for long.
     idle: bool,
+    connected: bool,
+    answering: BTreeSet<i64>,
 }
 
 impl Transcript {
@@ -110,6 +135,8 @@ impl Transcript {
             preview: None,
             live: true,
             idle: false,
+            connected: false,
+            answering: BTreeSet::new(),
         }
     }
 
@@ -159,6 +186,81 @@ impl Transcript {
             .any(|row| row.key == Key::Post(id) && matches!(row.role, Role::Owner(_)))
     }
 
+    pub(crate) fn has_request(&self, id: &str) -> bool {
+        self.rows.iter().any(|row| row.meta.as_ref()
+            .is_some_and(|meta| meta.request_id.as_deref() == Some(id)))
+    }
+
+    pub(crate) fn focus_post(&self, target: &PostRef) -> bool {
+        let Some(row) = self.rows.iter().find(|row| row.meta.as_ref()
+            .is_some_and(|meta| meta.reference == *target))
+        else {
+            return false;
+        };
+        if let Some(element) = row.element().and_then(|element| element.dyn_ref::<HtmlElement>()) {
+            element.scroll_into_view();
+            drop(element.focus());
+        }
+        true
+    }
+
+    pub(crate) fn open_question(&self, target: &PostRef, question: &str) -> bool {
+        !self.answering.contains(&target.id) && self.has_open_question(target, question)
+    }
+
+    pub(crate) fn has_open_question(&self, target: &PostRef, question: &str) -> bool {
+        self.rows.iter().any(|row| {
+            row.meta.as_ref().is_some_and(|meta| {
+                meta.reference == *target && meta.open_question.as_deref() == Some(question)
+            })
+        })
+    }
+
+    pub(crate) fn open_question_after(&self, after: i64) -> Option<i64> {
+        let mut cards = self.rows.iter().filter_map(|row| {
+            let meta = row.meta.as_ref()?;
+            meta.open_question.as_ref().map(|_| meta.reference.id)
+        });
+        let first = cards.next()?;
+        Some(if first > after {
+            first
+        } else {
+            cards.find(|id| *id > after).unwrap_or(first)
+        })
+    }
+
+    pub(crate) fn question_working(&mut self, id: i64, working: bool) {
+        if working {
+            self.answering.insert(id);
+        } else {
+            self.answering.remove(&id);
+        }
+        if let Some(row) = self.rows.iter().find(|row| row.key == Key::Post(id)) {
+            row.question_enabled(self.connected && !working);
+        }
+    }
+
+    pub(crate) fn set_connected(&mut self, connected: bool) {
+        if self.connected == connected {
+            return;
+        }
+        self.connected = connected;
+        for row in &self.rows {
+            if let Key::Post(id) = row.key {
+                row.question_enabled(connected && !self.answering.contains(&id));
+            }
+        }
+    }
+
+    pub(crate) fn remove_post(&mut self, id: i64) {
+        self.answering.remove(&id);
+        if let Some(at) = self.rows.iter().position(|row| row.key == Key::Post(id)) {
+            drop_row(self.rows.remove(at));
+            self.update_backlinks();
+            self.update_class();
+        }
+    }
+
     /// Whether the newest owner message here has no reply shown after it yet, or a request is
     /// still being sent.
     pub(crate) fn awaiting_reply(&self) -> bool {
@@ -183,14 +285,19 @@ impl Transcript {
     }
 
     /// Adds or updates `posts`. Returns the first post ID kept when older rows were dropped.
-    pub(crate) fn upsert(&mut self, posts: Vec<Post>, trim: bool) -> Option<i64> {
+    pub(crate) fn upsert(&mut self, posts: Vec<Post>, trim: bool, live_page: bool) -> Option<i64> {
         let mut answered = false;
+        let mut changed = false;
         for post in posts {
+            if let Some(request) = &post.request_id {
+                self.withdraw_sending(request);
+            }
             let digest = digest(&post);
             let key = Key::Post(post.id);
             if let Some(at) = self.rows.iter().position(|row| row.key == key) {
                 if self.rows[at].digest != digest {
                     self.replace(at, &post, digest);
+                    changed = true;
                 }
                 continue;
             }
@@ -204,8 +311,10 @@ impl Transcript {
                 })
                 .unwrap_or(self.rows.len());
             self.insert_post(at, &post, digest);
+            changed = true;
         }
         if let Some(preview) = &mut self.preview
+            && live_page
             && preview.settled
         {
             if self.idle {
@@ -216,6 +325,9 @@ impl Transcript {
             }
         }
         let trimmed = trim.then(|| self.trim()).flatten();
+        if changed || trimmed.is_some() {
+            self.update_backlinks();
+        }
         self.update_class();
         trimmed
     }
@@ -230,6 +342,9 @@ impl Transcript {
             return None;
         }
         for row in self.rows.drain(..posts - MAX_ROWS) {
+            if let Key::Post(id) = row.key {
+                self.answering.remove(&id);
+            }
             if let Node::Dom(element, _) = row.node {
                 element.remove();
             }
@@ -258,6 +373,8 @@ impl Transcript {
             role,
             digest: 0,
             node,
+            meta: None,
+            backlinks: Vec::new(),
         });
         self.update_class();
     }
@@ -341,6 +458,8 @@ impl Transcript {
                 role: Role::Assistant,
                 digest: 0,
                 node,
+                meta: None,
+                backlinks: Vec::new(),
             });
             self.update_class();
         }
@@ -387,6 +506,7 @@ impl Transcript {
     /// Empties the transcript for another room.
     pub(crate) fn reset(&mut self) {
         self.preview = None;
+        self.answering.clear();
         self.rows.clear();
         if let Some(mount) = &self.mount {
             mount.list.set_text_content(None);
@@ -437,6 +557,8 @@ impl Transcript {
                 role: role(post),
                 digest,
                 node,
+                meta: Some(PostMeta::from(post)),
+                backlinks: Vec::new(),
             },
         );
     }
@@ -451,11 +573,13 @@ impl Transcript {
         row.node = node;
         row.role = role(post);
         row.digest = digest;
+        row.meta = Some(PostMeta::from(post));
+        row.backlinks.clear();
     }
 
     fn post_node(&self, post: &Post, before: Option<&Element>) -> Node {
         match &self.mount {
-            Some(mount) => match mount.post(post) {
+            Some(mount) => match mount.post(post, self.connected && !self.answering.contains(&post.id)) {
                 Ok((element, node)) => {
                     drop(mount.list.insert_before(&element, before.map(AsRef::as_ref)));
                     Node::Dom(element, node)
@@ -463,6 +587,33 @@ impl Transcript {
                 Err(_) => Node::Text(post.text.clone()),
             },
             None => Node::Text(post.text.clone()),
+        }
+    }
+
+    fn update_backlinks(&mut self) {
+        let Some(mount) = &self.mount else {
+            return;
+        };
+        let mut links = BTreeMap::<i64, Vec<i64>>::new();
+        for row in &self.rows {
+            if let Some(meta) = &row.meta
+                && let Some(source) = &meta.source
+                && source.room == meta.reference.room
+                && source.id != meta.reference.id
+            {
+                links.entry(source.id).or_default().push(meta.reference.id);
+            }
+        }
+        for row in &mut self.rows {
+            let Some(meta) = &row.meta else { continue };
+            let ids = links.remove(&meta.reference.id).unwrap_or_default();
+            if ids == row.backlinks {
+                continue;
+            }
+            if let Some(element) = row.element() {
+                drop(mount.backlinks(element, &meta.reference.room, &ids));
+            }
+            row.backlinks = ids;
         }
     }
 
@@ -488,6 +639,19 @@ impl Row {
         match &self.node {
             Node::Dom(element, _) => Some(element),
             Node::Text(_) => None,
+        }
+    }
+
+    fn question_enabled(&self, enabled: bool) {
+        if self.meta.as_ref().is_some_and(|meta| meta.open_question.is_some())
+            && let Some(row) = self.element()
+            && let Ok(Some(fields)) = row.query_selector(".question-fields")
+        {
+            if enabled {
+                drop(fields.remove_attribute("disabled"));
+            } else {
+                drop(fields.set_attribute("disabled", ""));
+            }
         }
     }
 }
@@ -516,13 +680,14 @@ fn digest(post: &Post) -> u64 {
     let mut hasher = DefaultHasher::new();
     post.text.hash(&mut hasher);
     post.title.hash(&mut hasher);
-    format!("{:?}{:?}", post.kind, post.mark).hash(&mut hasher);
-    post.question
-        .as_ref()
-        .map(|q| format!("{:?}{}", q.state, q.options.len()))
-        .hash(&mut hasher);
-    post.files.len().hash(&mut hasher);
+    post.kind.hash(&mut hasher);
+    post.mark.hash(&mut hasher);
+    post.question.hash(&mut hasher);
+    post.files.hash(&mut hasher);
     post.thread.hash(&mut hasher);
+    post.reply_to.hash(&mut hasher);
+    post.request_id.hash(&mut hasher);
+    post.created_ms.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -585,9 +750,12 @@ impl Mount {
         Ok((row, node))
     }
 
-    fn post(&self, post: &Post) -> Result<(Element, Text), JsValue> {
+    fn post(&self, post: &Post, question_enabled: bool) -> Result<(Element, Text), JsValue> {
         let role = role(post);
         let (row, node) = self.plain(role, &post.text, false)?;
+        let reference = PostRef { room: post.room.clone(), id: post.id }.wire();
+        row.set_attribute("data-post-ref", &reference)?;
+        row.set_attribute("tabindex", "-1")?;
         let head = row
             .first_element_child()
             .ok_or_else(|| JsValue::from_str("row without label"))?;
@@ -600,6 +768,11 @@ impl Mount {
             let heading = self.element("p", "message-title")?;
             heading.set_text_content(Some(title));
             row.insert_before(&heading, head.next_sibling().as_ref())?;
+        }
+        if let Some(source) = post.reply_to.as_deref().and_then(PostRef::parse) {
+            let text = if post.kind == PostKind::Answer { "답변의 요청" } else { "인용 원문" };
+            let button = self.source_button(&source.wire(), &format!("{text} #{}", source.id))?;
+            row.insert_before(&button, node.parent_node().as_ref())?;
         }
         if !post.files.is_empty() {
             let files = self.element("div", "chips")?;
@@ -619,31 +792,51 @@ impl Mount {
             row.append_child(&files)?;
         }
         if let Some(question) = &post.question {
-            let choices = self.element("div", "chips")?;
             let open = question.state == QuestionState::Open;
+            let form = self.element("form", "posted-question")?;
+            form.set_attribute("data-question", &question.id)?;
+            let fields = self.element("fieldset", "question-fields")?;
+            let legend = self.element("legend", "visually-hidden")?;
+            legend.set_text_content(Some("질문에 답하기"));
+            fields.append_child(&legend)?;
+            if !open || !question_enabled {
+                fields.set_attribute("disabled", "")?;
+            }
+            let choices = self.element("div", "chips")?;
             for (at, option) in question.options.iter().take(OPTIONS_MAX).enumerate() {
                 let number = at + 1;
                 let button = self.element("button", "chip")?;
                 button.set_attribute("type", "button")?;
                 button.set_attribute("data-act", "option")?;
-                button.set_attribute("data-question", &question.id)?;
                 button.set_attribute("data-option", &number.to_string())?;
-                let recommended = question
-                    .recommended
-                    .is_some_and(|r| usize::try_from(r).is_ok_and(|r| r == at || r == number));
-                let mark = if recommended { " (추천)" } else { "" };
+                let mark = if question.recommends(number) { " (추천)" } else { "" };
                 button.set_text_content(Some(&format!("{number}. {option}{mark}")));
-                if !open {
-                    button.set_attribute("disabled", "")?;
-                }
                 choices.append_child(&button)?;
             }
-            if !open {
-                let state = self.element("span", "chip-note")?;
-                state.set_text_content(Some(question_state(question.state)));
-                choices.append_child(&state)?;
+            if !question.options.is_empty() {
+                fields.append_child(&choices)?;
             }
-            row.append_child(&choices)?;
+            if open {
+                let label = self.element("label", "field")?;
+                label.set_text_content(Some("직접 답변"));
+                let input = self.element("textarea", "draft")?;
+                input.set_attribute("name", "answer")?;
+                input.set_attribute("rows", "2")?;
+                input.set_attribute("required", "")?;
+                input.set_attribute("maxlength", &proto::web::WEB_ANSWER_TEXT_MAX.to_string())?;
+                label.append_child(&input)?;
+                fields.append_child(&label)?;
+                let submit = self.element("button", "action secondary")?;
+                submit.set_attribute("type", "submit")?;
+                submit.set_text_content(Some("답변 보내기"));
+                fields.append_child(&submit)?;
+            } else {
+                let state = self.element("p", "chip-note")?;
+                state.set_text_content(Some(question_state(question.state)));
+                row.append_child(&state)?;
+            }
+            form.append_child(&fields)?;
+            row.append_child(&form)?;
         }
         if let Some(thread) = post.thread.as_deref().filter(|t| crate::ops::valid_room(t)) {
             let button = self.element("button", "chip")?;
@@ -655,7 +848,45 @@ impl Mount {
             row_buttons.append_child(&button)?;
             row.append_child(&row_buttons)?;
         }
+        if post.kind == PostKind::Owner {
+            let button = self.element("button", "chip")?;
+            button.set_attribute("type", "button")?;
+            button.set_attribute("data-act", "lane-create")?;
+            button.set_attribute("aria-label", &format!("메시지 #{}에서 Lane 열기", post.id))?;
+            button.set_text_content(Some("이 요청에서 Lane 열기"));
+            row.append_child(&button)?;
+        }
+        let quote = self.element("button", "chip quote-action")?;
+        quote.set_attribute("type", "button")?;
+        quote.set_attribute("data-act", "quote")?;
+        quote.set_attribute("aria-label", &format!("메시지 #{} 인용", post.id))?;
+        quote.set_text_content(Some("인용"));
+        row.append_child(&quote)?;
         Ok((row, node))
+    }
+
+    fn source_button(&self, reference: &str, text: &str) -> Result<Element, JsValue> {
+        let button = self.element("button", "chip source-action")?;
+        button.set_attribute("type", "button")?;
+        button.set_attribute("data-act", "source")?;
+        button.set_attribute("data-source", reference)?;
+        button.set_text_content(Some(text));
+        Ok(button)
+    }
+
+    fn backlinks(&self, row: &Element, room: &str, ids: &[i64]) -> Result<(), JsValue> {
+        if let Some(old) = row.query_selector(".message-backlinks")? {
+            old.remove();
+        }
+        if !ids.is_empty() {
+            let links = self.element("div", "chips message-backlinks")?;
+            for id in ids {
+                let button = self.source_button(&format!("web:{room}/{id}"), &format!("연결된 메시지 #{id}"))?;
+                links.append_child(&button)?;
+            }
+            row.append_child(&links)?;
+        }
+        Ok(())
     }
 }
 

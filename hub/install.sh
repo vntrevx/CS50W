@@ -1,23 +1,22 @@
 #!/bin/sh
-# Cataly Web installer. It downloads Cataly Web's own releases from github.com/vntrevx/CS50W (never
-# the original Cataly's) and checks their hashes; the verified binary's own `cataly install` then
-# re-checks the hashes, verifies the signature of SHA256SUMS with the release key compiled into it,
-# checks the executable format and the binary's version report (which must name cataly-web),
-# unpacks the browser assets, and only then switches. Nothing is started, no configuration is
-# written, no service is enabled.
+# Cataly Web installer for github.com/vntrevx/CS50W. Verify the signed checksum list with this
+# script's trusted key, then independently verify every file needed for this host. Only then can
+# the authenticated binary run the installer, which checks the files again before switching.
+# Nothing is started, no configuration is written, and no service is enabled.
 #
 #   sh install.sh             the newest stable Cataly Web release
 #   sh install.sh v1.2.3      that release (prereleases included)
 #   sh install.sh <folder>    release assets already in a local folder
 #
-# Needs a POSIX shell, curl, uname, and sha256sum or shasum.
+# Needs a POSIX shell, OpenSSL 3+ (including on macOS), and sha256sum or shasum.
+# Fetching a release also needs curl. Obtain this script itself from a trusted source.
 set -eu
 
 REPO="vntrevx/CS50W"
 PRODUCT="cataly-web"
 # The ed25519 public key Cataly Web releases are signed with (hex); scripts/release.sh refuses to
-# sign with any other key. Empty until the first release is signed: this installer then installs
-# only for a binary told its key through CATALY_RELEASE_KEY.
+# sign with any other key. Until pinned, only an explicitly supplied, trusted
+# CATALY_RELEASE_KEY (e.g. for locally signed fixtures) can authorize a release.
 RELEASE_KEY=""
 
 fail() {
@@ -26,8 +25,18 @@ fail() {
 }
 
 key=${RELEASE_KEY:-${CATALY_RELEASE_KEY:-}}
+[ "$#" -le 1 ] || fail "usage: sh install.sh [v<version> | <folder>]"
+export LC_ALL=C
 [ -n "$key" ] ||
 	fail "this install.sh holds no release key: no Cataly Web release is signed from it yet"
+case "$key" in
+*[!0-9a-fA-F]*) fail "the release key is not 64 hex digits" ;;
+esac
+[ "${#key}" = 64 ] || fail "the release key is not 64 hex digits"
+case "$(openssl version 2>/dev/null)" in
+"OpenSSL "[3-9].* | "OpenSSL "[1-9][0-9].*) ;;
+*) fail "OpenSSL 3 or later is required to verify the Ed25519 release signature (put it on PATH)" ;;
+esac
 
 case "$(uname -s) $(uname -m)" in
 "Linux x86_64") target=linux-x64 ;;
@@ -38,53 +47,72 @@ case "$(uname -s) $(uname -m)" in
 esac
 
 if command -v sha256sum >/dev/null 2>&1; then
-	hash_of() { sha256sum "$1" | cut -d' ' -f1; }
+	hash_of() { sha256sum <"$1" | cut -d' ' -f1; }
 elif command -v shasum >/dev/null 2>&1; then
-	hash_of() { shasum -a 256 "$1" | cut -d' ' -f1; }
+	hash_of() { shasum -a 256 <"$1" | cut -d' ' -f1; }
 else
 	fail "neither sha256sum nor shasum is installed"
 fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/cataly-web-install.XXXXXX") || fail "no temporary folder"
 chmod 700 "$tmp"
-trap 'rm -rf "$tmp"' EXIT INT TERM
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
 
-# fetch <url> <file> <max bytes>: HTTPS only, redirects to HTTPS only, bounded.
+# Decode only validated hex. Use octal escapes so the shell, not awk, writes the raw bytes.
+hex_bytes() {
+	escapes=$(printf '%s\n' "$1" | awk '
+		{ for (i = 1; i <= length($0); i += 2) {
+			hi = index("0123456789abcdef", tolower(substr($0, i, 1))) - 1
+			lo = index("0123456789abcdef", tolower(substr($0, i + 1, 1))) - 1
+			printf "\\0%03o", hi * 16 + lo
+		} }
+	') || return 1
+	printf '%b' "$escapes"
+}
+
+valid_version() {
+	case "$1" in *[!0-9A-Za-z.-]*) return 1 ;; esac
+	printf '%s\n' "$1" | grep -Eq '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[A-Za-z0-9.]{1,32})?$'
+}
+
+# fetch <url> <file> <max bytes> [timeout]: HTTPS only, redirects to HTTPS only, bounded.
 fetch() {
 	command -v curl >/dev/null 2>&1 || fail "curl is not installed"
-	curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 120 \
+	curl -q --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time "${4:-120}" \
 		--max-filesize "$3" -o "$tmp/$2" "$1" || fail "download of $2 failed or exceeded its limit"
-	size=$(wc -c <"$tmp/$2" | tr -d ' ')
-	[ "$size" -le "$3" ] || fail "$2 is larger than $3 bytes"
+}
+
+# Copy into the private directory, never verifying and running separate reads from the source.
+asset_file() {
+	if [ -n "$source_dir" ]; then
+		[ -f "$source_dir/$1" ] || fail "$source_dir has no $1"
+		head -c "$(($2 + 1))" <"$source_dir/$1" >"$tmp/$1" || fail "cannot read $1"
+	else
+		fetch "$base/$1" "$1" "$2"
+	fi
+	size=$(wc -c <"$tmp/$1")
+	[ "$size" -le "$2" ] || fail "$1 is larger than $2 bytes"
 }
 
 source_dir=""
-case "${1:-}" in
-"") tag="" ;;
-v[0-9]*) tag="$1" ;;
-*)
-	[ -d "$1" ] || fail "'$1' is neither a release tag (v1.2.3) nor a folder"
-	source_dir=$(cd "$1" && pwd)
-	tag=""
-	;;
-esac
+tag=""
+if [ -n "${1:-}" ]; then
+	if [ -d "$1" ]; then
+		source_dir=$(CDPATH='' cd -- "$1" && pwd)
+	else
+		case "$1" in
+		v[0-9]*) tag="$1" ;;
+		*) fail "'$1' is neither a release tag (v1.2.3) nor a folder" ;;
+		esac
+		valid_version "${tag#v}" || fail "'$tag' is not a Cataly Web release tag"
+	fi
+fi
 
-if [ -n "$source_dir" ]; then
-	sums="$source_dir/SHA256SUMS"
-	[ -f "$sums" ] || fail "$source_dir has no SHA256SUMS"
-	cp "$sums" "$tmp/SHA256SUMS"
-	[ -f "$source_dir/SHA256SUMS.sig" ] && cp "$source_dir/SHA256SUMS.sig" "$tmp/SHA256SUMS.sig"
-	version=$(sed -n "s/^[0-9a-f]\{64\}  $PRODUCT-\(.*\)-$target\$/\1/p" "$tmp/SHA256SUMS")
-	[ -n "$version" ] || fail "SHA256SUMS lists no $PRODUCT binary for $target"
-	for asset in "$PRODUCT-$version-$target" "$PRODUCT-$version.ts" "$PRODUCT-$version-public.tar"; do
-		cp "$source_dir/$asset" "$tmp/" 2>/dev/null || fail "$asset is missing"
-	done
-else
+if [ -z "$source_dir" ]; then
 	if [ -z "$tag" ]; then
-		command -v curl >/dev/null 2>&1 || fail "curl is not installed"
-		curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 15 \
-			--max-filesize 1048576 -o "$tmp/releases.json" "https://api.github.com/repos/$REPO/releases?per_page=30" ||
-			fail "GitHub's release list is unreachable; try again, or pass an exact tag such as v0.2.0"
+		fetch "https://api.github.com/repos/$REPO/releases?per_page=30" releases.json 1048576 15
+		[ "$(wc -c <"$tmp/releases.json")" -le 1048576 ] || fail "GitHub's release list is too large"
 		# The repository also holds prereleases and releases of other software. A Cataly Web
 		# release is tagged v<major>.<minor>.<patch> and carries SHA256SUMS and
 		# cataly-web-<version>.ts; the newest stable one that is neither a draft nor a prerelease is
@@ -146,36 +174,70 @@ else
 		[ "$(echo "$newest" | cut -d' ' -f5)" = 1 ] ||
 			fail "release $tag has no $PRODUCT-${tag#v}-$target, browser assets or SHA256SUMS.sig; it cannot be installed on this host"
 	fi
-	version=${tag#v}
+	valid_version "${tag#v}" || fail "'$tag' is not a Cataly Web release tag"
 	base="https://github.com/$REPO/releases/download/$tag"
-	fetch "$base/SHA256SUMS" SHA256SUMS 65536
-	fetch "$base/SHA256SUMS.sig" SHA256SUMS.sig 1024
-	fetch "$base/$PRODUCT-$version-$target" "$PRODUCT-$version-$target" 134217728
-	fetch "$base/$PRODUCT-$version.ts" "$PRODUCT-$version.ts" 1048576
-	fetch "$base/$PRODUCT-$version-public.tar" "$PRODUCT-$version-public.tar" 67108864
 fi
 
-for asset in "$PRODUCT-$version-$target" "$PRODUCT-$version.ts" "$PRODUCT-$version-public.tar"; do
-	lines=$(grep -c "  $asset\$" "$tmp/SHA256SUMS" || true)
-	[ "$lines" = 1 ] || fail "SHA256SUMS must list $asset exactly once"
-	want=$(grep "  $asset\$" "$tmp/SHA256SUMS" | cut -d' ' -f1)
-	[ "$(hash_of "$tmp/$asset")" = "$want" ] || fail "$asset does not match SHA256SUMS; nothing was installed"
-done
+asset_file SHA256SUMS 65536
+asset_file SHA256SUMS.sig 1024
+signature=$(awk '
+	{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+	$0 != "" { count++; sig = $0 }
+	END { if (count != 1 || length(sig) != 128 || sig ~ /[^0-9a-fA-F]/) exit 1; print sig }
+' "$tmp/SHA256SUMS.sig") || fail "SHA256SUMS.sig is not a 64-byte hex signature"
+# RFC 8410 SubjectPublicKeyInfo for an Ed25519 key: fixed DER prefix followed by the 32-byte key.
+hex_bytes "302a300506032b6570032100$key" >"$tmp/release.der"
+hex_bytes "$signature" >"$tmp/release.sig"
+openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$tmp/release.der" \
+	-sigfile "$tmp/release.sig" -in "$tmp/SHA256SUMS" >/dev/null 2>&1 ||
+	fail "SHA256SUMS.sig does not match SHA256SUMS and the trusted release key"
+
+version=$(awk -v prefix="$PRODUCT-" -v suffix="-$target" '
+	{ sub(/\r$/, ""); name = substr($0, 67) }
+	index(name, prefix) == 1 && substr(name, length(name) - length(suffix) + 1) == suffix {
+		count++
+		version = substr(name, length(prefix) + 1, length(name) - length(prefix) - length(suffix))
+	}
+	END { if (count != 1) exit 1; print version }
+' "$tmp/SHA256SUMS") || fail "SHA256SUMS must list exactly one $PRODUCT binary for $target"
+valid_version "$version" || fail "SHA256SUMS names an invalid release version"
+[ -z "$tag" ] || [ "$version" = "${tag#v}" ] || fail "SHA256SUMS names $version, not $tag"
+
+# Treat file names as literals, not regular expressions or expressions from the manifest.
+verified_asset() {
+	want=$(awk -v name="$1" '
+		{ sub(/\r$/, "") }
+		substr($0, 67) == name {
+			count++
+			hash = substr($0, 1, 64)
+			sep = substr($0, 65, 2)
+		}
+		END {
+			if (count != 1 || hash ~ /[^0-9a-fA-F]/ || (sep != "  " && sep != " *")) exit 1
+			print tolower(hash)
+		}
+	' "$tmp/SHA256SUMS") || fail "SHA256SUMS must list $1 exactly once with a valid hash"
+	asset_file "$1" "$2"
+	[ "$(hash_of "$tmp/$1")" = "$want" ] || fail "$1 does not match SHA256SUMS; nothing was installed"
+}
+binary="$PRODUCT-$version-$target"
+verified_asset "$binary" 134217728
+verified_asset "$PRODUCT-$version.ts" 1048576
+verified_asset "$PRODUCT-$version-public.tar" 67108864
 
 echo "Cataly Web $version for $target; release key $key"
-chmod 700 "$tmp/$PRODUCT-$version-$target"
+chmod 700 "$tmp/$binary"
 
-# Over an existing Cataly Web install, its own binary first checks that this version can read the
-# store: a hub that cannot read it refuses to start. It exits 6 when it refuses; nothing has changed
-# then. The original Cataly's program folder (`cataly`) is never read or changed.
+# Over an existing Cataly Web install, its own binary must confirm that this version can read the
+# store before anything changes. A failed or unsupported preflight must not authorize replacement.
+# The original Cataly's program folder (`cataly`) is never read or changed.
 case "${XDG_DATA_HOME:-}" in
 /*) installed="$XDG_DATA_HOME/$PRODUCT/current/cataly" ;;
 *) installed="${HOME:-}/.local/share/$PRODUCT/current/cataly" ;;
 esac
 if [ -x "$installed" ]; then
-	checked=0
-	"$installed" install --preflight "$tmp/$PRODUCT-$version-$target" || checked=$?
-	[ "$checked" != 6 ] || fail "the installed Cataly Web refused $version; nothing was installed"
+	"$installed" install --preflight "$tmp/$binary" ||
+		fail "the installed Cataly Web refused $version; nothing was installed (preflight exited $?)"
 fi
 
-"$tmp/$PRODUCT-$version-$target" install --from "$tmp"
+CATALY_RELEASE_KEY="$key" "$tmp/$binary" install --from "$tmp"

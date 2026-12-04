@@ -891,6 +891,31 @@ impl<R: Runtime> Lead<R> {
     /// Starts the lead (COORD req. 2): refused when a lead runs; resume or fresh by [`plan`]. Earlier
     /// automatic restarts no longer count.
     pub(crate) async fn start(self: &Arc<Self>, fresh: bool) -> Result<View, String> {
+        self.start_from(fresh, false).await
+    }
+
+    /// A browser can only start the configured Lead after a stop or hold, never bypass quota.
+    pub(crate) async fn start_web(self: &Arc<Self>) -> Result<Phase, String> {
+        self.start_from(false, true).await.map(|view| view.phase)
+    }
+
+    /// The same admission exposed by the operations panel; start checks again under its lock.
+    pub(crate) async fn check_web_start(&self) -> Result<(), String> {
+        if self.env.config.borrow().lead.is_none() {
+            return Err("the hub has no configured Lead".into());
+        }
+        if self.recovering()
+            || !matches!(self.phase().0, Phase::NotStarted | Phase::Stopped | Phase::Held)
+        {
+            return Err("the configured Lead is not stopped or held".into());
+        }
+        if self.kept_quota().await?.is_some() {
+            return Err("the Lead remains blocked by quota exhaustion; wait for quota to recover".into());
+        }
+        Ok(())
+    }
+
+    async fn start_from(self: &Arc<Self>, fresh: bool, web_only: bool) -> Result<View, String> {
         let launched = self.launched.load(Ordering::Acquire);
         let _one = if let Ok(lock) = self.starting.try_lock() {
             lock
@@ -910,6 +935,9 @@ impl<R: Runtime> Lead<R> {
             }
             lock
         };
+        if web_only {
+            self.check_web_start().await?;
+        }
         self.startup_cancel.send_replace(true);
         if self.current().is_some_and(|session| session.alive()) {
             return Err("a lead is already running".into());
@@ -2211,8 +2239,12 @@ impl<R: Runtime> Lead<R> {
             .collect())
     }
 
-    pub(crate) async fn settle(&self, index: usize, confirm: bool) -> Result<(), String> {
-        self.mailbox.settle(index, confirm).await?;
+    pub(crate) async fn settle(
+        &self,
+        settlement: crate::proto::Settlement,
+        confirm: bool,
+    ) -> Result<(), String> {
+        self.mailbox.settle(settlement, confirm).await?;
         self.touch();
         self.wake.notify_one();
         Ok(())
@@ -2223,6 +2255,12 @@ impl<R: Runtime> Lead<R> {
         self.current()
             .filter(|s| s.alive())
             .ok_or_else(|| "no lead session is running".to_string())
+    }
+
+    /// Keeps this exact lead child current through a synchronous approval consume.
+    pub(crate) fn approval_current(&self, expected: &Arc<R::Session>) -> Option<impl Sized> {
+        let state = self.state();
+        state.session.as_ref().is_some_and(|actual| Arc::ptr_eq(actual, expected)).then_some(state)
     }
 
     pub(crate) async fn interrupt(&self) -> Result<String, String> {

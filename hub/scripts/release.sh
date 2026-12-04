@@ -33,7 +33,7 @@
 # published, pushed or uploaded. The key pair lives in ~/.config/cataly-web-release: release.pub
 # (64 hex digits) and release.pem (the private key, used only by openssl).
 #
-# Needs file, git, grep, jq, npm, openssl, sha256sum, tar and od.
+# Needs OpenSSL 3+, file, find, git, grep, jq, npm, sha256sum, GNU tar and od.
 set -eu
 
 fail() {
@@ -58,7 +58,7 @@ while [ $# -gt 0 ]; do
 	[ $# -ge 2 ] || fail "$usage"
 	case "$1" in
 	--public)
-		[ -f "$2/index.html" ] || fail "$2 is not a public folder: it has no index.html"
+		[ -s "$2/index.html" ] || fail "$2 is not a public folder: it has no nonempty index.html"
 		public=$(cd "$2" && pwd)
 		shift 2
 		continue
@@ -92,7 +92,7 @@ case " $added" in
 *) fail "no binary for linux-x64, which runs here; $usage" ;;
 esac
 
-for tool in file git grep jq npm openssl sha256sum tar od; do
+for tool in file find git grep jq npm openssl sha256sum tar od; do
 	command -v "$tool" >/dev/null 2>&1 || fail "$tool is not installed"
 done
 [ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || fail "release.sh runs on Linux x86_64: it runs the linux-x64 binary"
@@ -105,9 +105,6 @@ done
 
 key=$(tr -d ' \n' <"$keys/release.pub")
 echo "$key" | grep -Eq '^[0-9a-f]{64}$' || fail "$keys/release.pub is not 64 lower-case hex digits"
-# The private key must be the one the binary will trust.
-pem_key=$(openssl pkey -in "$keys/release.pem" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
-[ "$pem_key" = "$key" ] || fail "release.pem does not belong to release.pub"
 # install.sh is read straight from the repository, so it must hold this key already.
 grep -q "^RELEASE_KEY=\"$key\"\$" install.sh || fail "hub/install.sh does not hold the key in $keys/release.pub"
 commit=$(git rev-parse HEAD)
@@ -137,22 +134,36 @@ for pair in $added; do
 done
 
 out="$(dirname "$(git rev-parse --show-toplevel)")/release-local/v$version"
-[ ! -e "$out" ] || fail "$out exists; remove it to sign $version again"
-part="$out.part"
-rm -rf "$part"
-mkdir -p "$part"
+[ ! -e "$out" ] && [ ! -L "$out" ] || fail "$out exists; remove it to sign $version again"
+mkdir -p "$(dirname "$out")"
 work=$(mktemp -d "${TMPDIR:-/tmp}/cataly-web-release.XXXXXX") || fail "no temporary folder"
-trap 'rm -rf "$work"' EXIT INT TERM
+part=""
+trap 'rm -rf "$work"; if [ -n "$part" ]; then rm -rf "$part"; fi' EXIT
+trap 'exit 1' HUP INT TERM
+part=$(mktemp -d "$(dirname "$out")/.cataly-web-release.XXXXXX") || fail "no release staging folder"
 
-packs=""
+# Compare the complete Ed25519 SubjectPublicKeyInfo, not a suffix of an arbitrary public key.
+openssl pkey -in "$keys/release.pem" -pubout -outform DER -out "$work/release.der" ||
+	fail "the public key could not be read from release.pem"
+pem_der=$(od -An -v -tx1 "$work/release.der" | tr -d ' \n')
+[ "$pem_der" = "302a300506032b6570032100$key" ] || fail "release.pem does not belong to release.pub"
+
+# The installer bounds these assets before parsing or copying them.
+check_size() {
+	bytes=$(wc -c <"$1")
+	[ "$bytes" -gt 0 ] && [ "$bytes" -le "$2" ] ||
+		fail "$(basename "$1") must be nonempty and at most $2 bytes"
+}
+
 for pair in $added; do
 	target=${pair%%=*}
 	binary="$part/$product-$version-$target"
 	cp "${pair#*=}" "$binary"
+	check_size "$binary" 134217728
 	chmod 755 "$binary"
 	cp "$(dirname "${pair#*=}")/THIRD-PARTY-NOTICES-$target.txt" "$part/"
 	chmod 644 "$part/THIRD-PARTY-NOTICES-$target.txt"
-	packs="$packs $target=$binary"
+	set -- "$@" "$target=$binary"
 done
 
 bin="$part/$product-$version-linux-x64"
@@ -162,13 +173,19 @@ report=$("$bin" version --json) || fail "the linux-x64 binary gave no version re
 [ "$(echo "$report" | jq -r .commit)" = "$commit" ] || fail "the linux-x64 binary does not name commit $commit"
 [ "$(echo "$report" | jq -r .target)" = linux-x64 ] || fail "the linux-x64 binary reports another target"
 "$bin" extension >"$part/$product-$version.ts" || fail "the linux-x64 binary wrote no extension"
+check_size "$part/$product-$version.ts" 1048576
 # The browser assets as a reproducible ustar archive: regular files and folders only.
-[ -z "$(find "$public" ! -type f ! -type d)" ] || fail "$public holds something that is neither a file nor a folder"
+unsupported=$(find "$public" ! -type f ! -type d -print -quit) || fail "cannot enumerate $public"
+[ -z "$unsupported" ] || fail "$public holds something that is neither a file nor a folder"
+entries=$(find "$public" -printf x >"$work/public-entries" && wc -c <"$work/public-entries") ||
+	fail "cannot enumerate $public"
+[ "$entries" -le 10000 ] || fail "$public holds more than 10000 entries"
+archive="$part/$product-$version-public.tar"
 tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u+rw,go+r \
-	-cf "$part/$product-$version-public.tar" -C "$public" . || fail "the browser assets could not be archived"
+	--hard-dereference -cf "$archive" -C "$public" . || fail "the browser assets could not be archived"
+check_size "$archive" 67108864
 cp install.sh LICENSE NOTICE "$part/"
-# shellcheck disable=SC2086 # one word per target; release paths hold no white space
-sh scripts/npm-pack.sh "$version" "$part" $packs
+sh scripts/npm-pack.sh "$version" "$part" "$@"
 
 (
 	cd "$part"
@@ -180,12 +197,15 @@ sh scripts/npm-pack.sh "$version" "$part" $packs
 	done >"$work/SHA256SUMS"
 )
 mv "$work/SHA256SUMS" "$part/SHA256SUMS"
+check_size "$part/SHA256SUMS" 65536
 openssl pkeyutl -sign -rawin -inkey "$keys/release.pem" -in "$part/SHA256SUMS" -out "$work/sig" ||
 	fail "signing failed"
-openssl pkeyutl -verify -rawin -inkey "$keys/release.pem" -sigfile "$work/sig" -in "$part/SHA256SUMS" >/dev/null ||
+openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$work/release.der" \
+	-sigfile "$work/sig" -in "$part/SHA256SUMS" >/dev/null ||
 	fail "the signature does not verify"
 od -An -v -tx1 "$work/sig" | tr -d ' \n' >"$part/SHA256SUMS.sig"
 
-mv "$part" "$out"
+chmod 755 "$part"
+mv -T "$part" "$out"
 echo "Cataly Web $version (commit $commit) in $out:"
 ls -l "$out"

@@ -344,9 +344,9 @@ fn profile_check_and_revert() {
     assert!(hub.stop().success());
 }
 
-/// The ops panel can still recover an uncertain create after the lane board was removed.
+/// A legacy board receipt can still be reconciled without rewriting the saved panel body.
 #[test]
-fn board_found_recovers_the_ops_panel_without_recreating_it() {
+fn board_found_reconciles_a_legacy_panel_receipt() {
     let (mut hub, _) = coord_hub("");
     start(&mut hub);
     assert!(hub.stop().success());
@@ -380,6 +380,7 @@ fn board_found_recovers_the_ops_panel_without_recreating_it() {
     assert_eq!(saved["message"], params["message"]);
     assert_eq!(saved["state"], Value::Null);
     assert_eq!(saved["attempts"], 1);
+    assert_eq!(saved["body"], doc["body"]);
     assert!(hub.stop().success());
 }
 

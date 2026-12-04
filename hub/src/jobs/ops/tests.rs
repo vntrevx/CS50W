@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::store::tests::open_temp;
-use crate::store::web::PostRow;
+use crate::store::web::{PostRow, WebDone, WebWrite};
 
 const MIN: i64 = 60_000;
 const START: i64 = 1_800_000_000_000;
@@ -38,6 +38,7 @@ fn job(name: &str, failures: i64) -> JobView {
         held: false,
         consumed: false,
         needs_ack: false,
+        web_enable: false,
         next_due_ms: None,
         skipped: 0,
         error_streak: failures,
@@ -173,6 +174,107 @@ async fn recent_keeps_the_last_events_without_routine_ones() {
         .unwrap();
     let jobs: Vec<&str> = state.recent.iter().map(|r| r.job.as_str()).collect();
     assert_eq!(jobs, ["mail3", "mail4", "mail5"]);
+}
+
+fn configured() -> Config {
+    crate::config::parse(
+        "[hub]\nlanguage = \"en\"\n[destinations.cataly-ops]\nkind = \"web\"\nroom = \"ops\"\n",
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn alert_pages_skip_conversation_notices_and_project_a_resolution_without_payloads() {
+    const PRIVATE: &str = "private-fixture-payload";
+    let room = Room::new("ops-page");
+    let alert = event("pressure.alert", PRIVATE, START, Some(r#"{"cause":"load"}"#));
+    room.at(START, vec![alert], None, Language::English).await;
+    let opened = room.posts().await[0].id;
+
+    let private = web::post(
+        &room.store,
+        web::Post {
+            room: ROOM.into(),
+            kind: "notice",
+            lane: None,
+            title: Some(PRIVATE.into()),
+            text: PRIVATE.into(),
+            seed: "return:fixture".into(),
+            reply_to: Some(format!("web:{ROOM}/{opened}")),
+            files: Vec::new(),
+        },
+    ).await.unwrap();
+    let config = configured();
+    let active = alerts::page(&room.store, &config, None, 1, START).await.unwrap();
+    assert_eq!(active["notices"][0]["id"], opened);
+    assert_eq!(active["notices"][0]["state"], "active");
+    assert!(active["next"].is_null());
+
+    let clear = event("pressure.clear", PRIVATE, START + MIN, None);
+    let unknown = event(PRIVATE, PRIVATE, START + MIN + 1, Some(r#"{"secret":"private-fixture-payload"}"#));
+    room.at(START + MIN, vec![clear, unknown], None, Language::English).await;
+    let newest = alerts::page(&room.store, &config, None, 1, START + MIN).await.unwrap();
+    let resolution = newest["next"].as_i64().unwrap();
+    assert!(resolution > private);
+    assert_eq!(newest["notices"][0]["state"], "resolution");
+    assert!(!newest.to_string().contains(PRIVATE));
+    let older = alerts::page(&room.store, &config, Some(resolution), 1, START + MIN).await.unwrap();
+    assert_eq!(older["notices"][0]["id"], opened);
+    assert_eq!(older["notices"][0]["state"], "resolved");
+    assert_eq!(older["notices"][0]["read"], false);
+    assert!(older["next"].is_null());
+}
+
+#[tokio::test]
+async fn acknowledging_an_alert_requires_its_room_and_does_not_mark_the_conversation() {
+    let room = Room::new("ops-ack");
+    let alert = event("pressure.alert", "host", START, None);
+    let clear = event("pressure.clear", "host", START + MIN, None);
+    room.at(START, vec![alert], None, Language::English).await;
+    room.at(START + MIN, vec![clear], None, Language::English).await;
+    let posts = room.posts().await;
+    let (original, resolution) = (posts[0].id, posts[1].id);
+
+    for (room_name, id, found) in [
+        ("home", resolution, false),
+        (ROOM, resolution, true),
+        (ROOM, resolution, true),
+    ] {
+        let done = room.store.web(WebWrite::ReadAlert { room: room_name.into(), id }).await.unwrap();
+        assert_eq!(done, WebDone::AlertRead(found));
+    }
+    let config = configured();
+    let acknowledged = alerts::page(&room.store, &config, None, 2, START + MIN).await.unwrap();
+    assert_eq!(acknowledged["notices"][0]["read"], true);
+    assert_eq!(acknowledged["notices"][1]["id"], original);
+    assert_eq!(acknowledged["notices"][1]["read"], false);
+    assert!(room.posts().await.iter().all(|post| !post.read));
+
+    room.store.web(WebWrite::Read { room: ROOM.into(), upto: resolution }).await.unwrap();
+    let after_room_jump = alerts::page(&room.store, &config, None, 2, START + MIN).await.unwrap();
+    assert_eq!(after_room_jump["notices"][1]["read"], false);
+}
+
+#[tokio::test]
+async fn mute_expires_without_hiding_an_unposted_active_alarm() {
+    let room = Room::new("ops-muted-feed");
+    let until = START + MIN;
+    docs::put(&room.store, MUTE_STATE, MUTE_ID, &Mute { until_ms: Some(until) }, None).await.unwrap();
+    let failure = event("backup.refused", "backup", START, None);
+    room.at(START, vec![failure], None, Language::English).await;
+    let config = configured();
+    let muted = alerts::page(&room.store, &config, None, 2, until - 1).await.unwrap();
+    assert_eq!(muted["muted_until_ms"], until);
+    assert_eq!(muted["suppressed_active"], 1);
+    assert_eq!(muted["notices"], json!([]));
+    assert_eq!(muted["recent"][0]["at_ms"], START);
+    let expired = alerts::page(&room.store, &config, None, 2, until).await.unwrap();
+    assert!(expired["muted_until_ms"].is_null());
+    assert_eq!(expired["suppressed_active"], 1);
+    let clear = event("backup.clean", "backup", until, None);
+    room.at(until, vec![clear], None, Language::English).await;
+    let resolved = alerts::page(&room.store, &config, None, 2, until).await.unwrap();
+    assert_eq!(resolved["suppressed_active"], 0);
 }
 
 /// The projection words the facts the browser shows: a near-spent provider a live session uses

@@ -193,7 +193,10 @@ impl Layout {
         dir.filter_map(Result::ok)
             .filter_map(|e| {
                 let bytes = super::fs::read_private(&e.path(), 64 * 1024).ok()??;
-                serde_json::from_slice::<Record>(&bytes).ok()
+                let record: Record = serde_json::from_slice(&bytes).ok()?;
+                (release::Version::parse(&record.version).is_some()
+                    && e.file_name() == std::ffi::OsStr::new(&format!("{}.json", record.version)))
+                    .then_some(record)
             })
             .collect()
     }
@@ -319,13 +322,10 @@ fn copy_hashed(src: &Path, dst: &Path, cap: u64) -> Result<String, String> {
 pub(crate) struct Staged {
     pub(crate) dir: PathBuf,
     pub(crate) record: Record,
+    pub(crate) report: release::Report,
 }
 
 impl Staged {
-    pub(crate) fn binary(&self) -> PathBuf {
-        self.dir.join(BINARY)
-    }
-
     /// Drops the staged files.
     pub(crate) fn discard(self) {
         let _ = make_writable_and_remove(&self.dir);
@@ -403,21 +403,22 @@ pub(crate) async fn stage(layout: &Layout, from: &Path, source: &str) -> Result<
                 report.version, report.target
             ));
         }
-        Ok(Record {
-            version: version.clone(),
-            commit: report.commit,
-            target: report.target,
-            binary_sha256: bin_hash.clone(),
-            extension_sha256: ext_hash.clone(),
+        let record = Record {
+            version,
+            commit: report.commit.clone(),
+            target: report.target.clone(),
+            binary_sha256: bin_hash,
+            extension_sha256: ext_hash,
             public_sha256,
             source: source.to_string(),
             installed_ms: super::now_ms(),
             role: "kept".into(),
-        })
+        };
+        Ok((record, report))
     }
     .await;
     match staged {
-        Ok(record) => Ok(Staged { dir, record }),
+        Ok((record, report)) => Ok(Staged { dir, record, report }),
         Err(e) => {
             let _ = make_writable_and_remove(&dir);
             Err(e)
@@ -522,11 +523,21 @@ pub(crate) fn retain_packages(layout: &Layout, keep: &[&str]) {
 /// when the record names them, the browser assets.
 pub(crate) fn verify_files(layout: &Layout, record: &Record) -> Result<(), String> {
     let dir = layout.version_dir(&record.version);
+    let kind = fs::symlink_metadata(&dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !kind.is_dir() {
+        return Err(format!("{} is not a version directory", dir.display()));
+    }
     for (name, want, cap) in [
         (BINARY, &record.binary_sha256, BINARY_MAX),
         (EXTENSION, &record.extension_sha256, EXTENSION_MAX),
     ] {
         let path = dir.join(name);
+        let kind = fs::symlink_metadata(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if !kind.is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
         let got = release::sha256_file(&path, cap)?;
         if &got != want {
             return Err(format!("{} does not match its record", path.display()));
@@ -597,14 +608,21 @@ pub(crate) fn place(layout: &Layout, staged: Staged) -> Result<Record, String> {
                     && r.extension_sha256 == record.extension_sha256
                     && r.public_sha256 == record.public_sha256 =>
             {
-                verify_files(layout, &r)?;
                 staged.discard();
+                verify_files(layout, &r)?;
                 return Ok(r);
             }
-            _ if layout.current_version().as_deref() == Some(record.version.as_str()) => {
+            Some(_) => {
                 staged.discard();
                 return Err(format!(
-                    "version {} is installed with other files; nothing changed",
+                    "version {} is already recorded with other files; nothing changed",
+                    record.version
+                ));
+            }
+            None if layout.current_version().as_deref() == Some(record.version.as_str()) => {
+                staged.discard();
+                return Err(format!(
+                    "version {} is installed without a record; nothing changed",
                     record.version
                 ));
             }

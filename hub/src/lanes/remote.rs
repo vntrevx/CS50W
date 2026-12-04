@@ -167,6 +167,10 @@ impl<R: Runtime> Lanes<R> {
         let local = |args: &'static [&'static str]| git(&here, &v.cwd, args, LOCAL);
         let (ok, url) = local(&["remote", "get-url", "origin"]).await?;
         let url = url.trim().to_string();
+        let expected_origin = v.worktree.as_ref().and_then(|w| w.remote_origin_sha256.as_deref());
+        if expected_origin.is_some_and(|expected| crate::config::sha256_hex(url.as_bytes()) != expected) {
+            return Err("the configured repository's Git origin changed before the worker could start".into());
+        }
         if !ok || url.is_empty() {
             return Err(format!(
                 "{} has no Git origin; a lane on {worker} starts from a pushed commit",
@@ -175,6 +179,13 @@ impl<R: Runtime> Lanes<R> {
         }
         let origin = crate::config::workers::normalise_origin(&url)
             .ok_or_else(|| format!("the origin {url} cannot be matched on a worker"))?;
+        if expected_origin.is_some()
+            && self.cfg().workers.get(worker).is_some_and(|settings| {
+                !settings.repos.is_empty() && !settings.repos.contains(&origin)
+            })
+        {
+            return Err("the configured worker is no longer assigned this repository".into());
+        }
         let base = v.worktree.as_ref().map_or("HEAD", |w| w.base.as_str());
         let (ok, commit) = git(
             &here,
@@ -214,6 +225,9 @@ impl<R: Runtime> Lanes<R> {
                     .await?;
                 if done.success() {
                     Ok(String::from_utf8_lossy(&done.stdout).trim().to_string())
+                } else if expected_origin.is_some() {
+                    // The browser need not receive Git's URL arguments or credential-bearing errors.
+                    Err(format!("Git could not prepare the configured repository on {worker}"))
                 } else {
                     Err(format!(
                         "{} failed on {worker}: {}",
@@ -244,6 +258,17 @@ impl<R: Runtime> Lanes<R> {
             ];
             run(argv.map(str::to_string).to_vec(), clone.clone(), STEP).await?;
         }
+        if let Some(expected) = expected_origin {
+            let origin_url = run(
+                ["git", "remote", "get-url", "origin"].map(str::to_string).to_vec(),
+                clone.clone(),
+                STEP,
+            )
+            .await?;
+            if crate::config::sha256_hex(origin_url.as_bytes()) != expected {
+                return Err("the worker's cached repository has a different Git origin".into());
+            }
+        }
         let argv = ["git", "fetch", "--quiet", "--prune", "origin"];
         run(argv.map(str::to_string).to_vec(), clone.clone(), FETCH).await?;
         let argv = ["git", "cat-file", "-e", &format!("{commit}^{{commit}}")];
@@ -263,17 +288,13 @@ impl<R: Runtime> Lanes<R> {
             .worktree
             .as_ref()
             .map_or_else(|| format!("cataly/{}", v.key), |w| w.branch.clone());
-        let argv = [
-            "git",
-            "worktree",
-            "add",
-            "--quiet",
-            "-b",
-            &branch,
-            &text(&lane),
-            &commit,
-        ];
-        run(argv.map(str::to_string).to_vec(), clone.clone(), STEP).await?;
+        let lane_path = text(&lane);
+        let mut argv = vec!["git"];
+        if v.checks.iter().any(|check| matches!(check, super::checks::Signal::WorkspaceFile { .. })) {
+            argv.extend(["-c", "core.hooksPath=/dev/null"]);
+        }
+        argv.extend(["worktree", "add", "--quiet", "-b", &branch, "--", &lane_path, &commit]);
+        run(argv.into_iter().map(str::to_string).collect(), clone.clone(), STEP).await?;
         let cwd = stat(&link, &lane).await?.1.unwrap_or_else(|| text(&lane));
         let machine = format!("{worker} ({} {})", capital(&link.hello.os), link.hello.arch);
         Ok(Prepared {

@@ -5,7 +5,7 @@ use tungstenite::Message as ClientMessage;
 
 type Browser = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-async fn paired(h: &Harness) -> Result<Browser, Box<dyn Error>> {
+pub(super) async fn paired(h: &Harness) -> Result<Browser, Box<dyn Error>> {
     let mut ws = connect(h, &[OWNER_LOGIN]).await?;
     let hello = serde_json::to_string(&Hello {
         token: h.token.clone(),
@@ -15,25 +15,25 @@ async fn paired(h: &Harness) -> Result<Browser, Box<dyn Error>> {
     Ok(ws)
 }
 
-async fn send(ws: &mut Browser, id: u64, method: &str, params: Value) -> TestResult {
+pub(super) async fn send(ws: &mut Browser, id: u64, method: &str, params: Value) -> TestResult {
     let request = Request::new(id, method, params).encode()?;
     ws.send(ClientMessage::Text(request.into())).await?;
     Ok(())
 }
 
-async fn reply(ws: &mut Browser, id: u64) -> Result<Reply, Box<dyn Error>> {
+pub(super) async fn reply(ws: &mut Browser, id: u64) -> Result<Reply, Box<dyn Error>> {
     let response = HubResponse::decode(&next_text(ws).await?)?;
     assert_eq!(response.id, id);
     Ok(response.reply)
 }
 
-struct Call {
-    request: Request,
+pub(super) struct Call {
+    pub(super) request: Request,
     wire: BufReader<UnixStream>,
 }
 
 impl Call {
-    async fn accept(listener: &UnixListener) -> TestResult<Self> {
+    pub(super) async fn accept(listener: &UnixListener) -> TestResult<Self> {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (stream, _) = listener.accept().await?;
             let mut wire = BufReader::new(stream);
@@ -45,17 +45,20 @@ impl Call {
         .await?
     }
 
-    async fn answer(mut self, value: Value) -> TestResult {
+    pub(super) async fn answer(mut self, value: Value) -> TestResult {
         let line = json!({"v": VERSION, "id": self.request.id, "ok": value});
+        self.send_line(&line.to_string()).await
+    }
+
+    pub(super) async fn send_line(&mut self, line: &str) -> TestResult {
         self.wire
-            .get_mut()
             .write_all(format!("{line}\n").as_bytes())
             .await?;
         Ok(())
     }
 }
 
-fn lead_status(last_event: u64) -> Value {
+pub(super) fn lead_status(last_event: u64) -> Value {
     json!({
         "phase": "live",
         "notice": null,
@@ -74,19 +77,19 @@ fn lead_status(last_event: u64) -> Value {
 }
 
 #[tokio::test]
-async fn web_lead_status_projects_readiness_and_cursor_without_changing_legacy() -> TestResult {
+async fn web_lead_status_projects_readiness_and_cursor_without_dialogs() -> TestResult {
     let (h, hub) = harness_with_hub(Exposure::Tailnet).await?;
     let mut ws = paired(&h).await?;
     let cursor = u64::MAX - 12;
     let mut upstream = lead_status(cursor);
     upstream["session"]["input_blocked"] = json!(true);
     upstream["tools"] = json!([{"name": "fixture", "schema": {"type": "object"}}]);
-
-    send(&mut ws, 20, "lead.status", json!({})).await?;
-    let legacy = Call::accept(&hub).await?;
-    assert_eq!(legacy.request.method, "lead.status");
-    legacy.answer(upstream.clone()).await?;
-    assert_eq!(reply(&mut ws, 20).await?, Reply::Ok(upstream.clone()));
+    upstream["session"]["dialogs"] = json!([{
+        "id": "omp-dialog",
+        "kind": "form",
+        "title": "private form",
+        "html": "<form>private contents</form>"
+    }]);
 
     send(&mut ws, 29, LEAD_STATUS, Value::Null).await?;
     let compact = Call::accept(&hub).await?;

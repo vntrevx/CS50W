@@ -9,6 +9,8 @@ use tokio::time::Instant;
 
 use super::record::State;
 use super::{Lanes, replies::Reply, startup::Ownership};
+use super::web_actions::Action;
+use super::web_view::{Target, online};
 use crate::host::inbox::ReceiptState;
 use crate::host::startup::Recovery;
 use crate::host::{Control, Runtime};
@@ -26,6 +28,11 @@ pub(super) struct Pending {
     /// An accepted owner override stays with this recovery episode, not with later restarts.
     #[serde(default)]
     pub(super) owner: bool,
+}
+
+pub(super) enum ReopenRequest {
+    Native(Option<Override>),
+    Web(Target),
 }
 
 /// The owner-authorized action applied atomically with its reopen intent.
@@ -77,13 +84,27 @@ impl<R: Runtime> Lanes<R> {
         self: &Arc<Self>,
         key: &str,
         note: Option<&str>,
-        owner: Option<Override>,
+        request: ReopenRequest,
         reply: &mut Reply,
     ) -> Result<String, String> {
-        self.starts.cancel(key);
-        self.starts.wait(Some(key)).await;
+        if matches!(request, ReopenRequest::Native(_)) {
+            self.starts.cancel(key);
+            self.starts.wait(Some(key)).await;
+        }
         let _turn = self.turn(key).await?;
         let (mut rec, mut rev) = self.load(key).await?;
+        let owner = match request {
+            ReopenRequest::Native(owner) => owner,
+            ReopenRequest::Web(target) => {
+                self.verify_web_target(&target, Target::lane(&rec, rev)).await?;
+                let reachable = rec.worker.is_none() || crate::worker::link::registry().is_some_and(|workers|
+                    online(workers, rec.worker.as_deref()));
+                if !Action::lane_options(&rec, self.bound_snapshot(&rec).as_deref(), reachable).contains(&Action::Reopen) {
+                    return Err("현재 작업 상태에서는 다시 열 수 없습니다.".into());
+                }
+                None
+            }
+        };
         let parked_held =
             rec.state == State::Held && rec.intent.as_ref().is_some_and(|i| i.outcome == "parked");
         if rec.intent.is_some() && !parked_held {

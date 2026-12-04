@@ -897,13 +897,15 @@ impl<H: VoiceHost> Session<H> {
             }
             return;
         }
-        let message: String = err["message"]
-            .as_str()
-            .unwrap_or("")
-            .chars()
-            .take(160)
-            .collect();
-        self.fail(format!("provider error {code}: {message}"));
+        // The provider's free-form message can echo request data or credentials.
+        if !code.is_empty()
+            && code.len() <= 64
+            && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            self.fail(format!("provider error {code}"));
+        } else {
+            self.fail("provider error".into());
+        }
     }
 }
 

@@ -13,8 +13,6 @@ pub(crate) const HOME: &str = "home";
 pub(crate) const PAGE: u32 = 50;
 /// Lane output entries one read shows.
 pub(crate) const LANE_READ: u64 = 20;
-const PAUSE_REASON: &str = "웹 작업공간에서 일시정지";
-const CLOSE_NOTE: &str = "웹 작업공간에서 닫음";
 
 /// Which posts of a room one `web.posts` page selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +23,10 @@ pub(crate) enum Page {
     After(i64),
     /// Posts before this ID.
     Before(i64),
+    /// Locate a post and following context without advancing the live cursor.
+    Locate(i64),
+    /// Re-read only this card without advancing the live cursor.
+    Refresh(i64),
 }
 
 /// A reply to a question post: one of its numbered options or free text.
@@ -34,72 +36,25 @@ pub(crate) enum Choice {
     Text(String),
 }
 
-/// Whose dialog an answer goes to.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DialogOwner {
-    Lead,
-    Lane(String),
-}
-
-/// One answer of an `ask` dialog.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct QuestionAnswer {
-    pub(crate) id: String,
-    pub(crate) selected: Vec<String>,
-    pub(crate) custom: Option<String>,
-}
-
-/// The answer shapes the hub forwards to a dialog.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum DialogAnswer {
-    Cancel,
-    Confirm(bool),
-    Value(String),
-    Answers(Vec<QuestionAnswer>),
-    Data(Map<String, Value>),
-}
-
-impl DialogAnswer {
-    pub(crate) fn to_value(&self) -> Value {
-        match self {
-            Self::Cancel => json!({"cancelled": true}),
-            Self::Confirm(confirmed) => json!({"confirmed": confirmed}),
-            Self::Value(value) => json!({"value": value}),
-            Self::Answers(items) => {
-                let items: Vec<Value> = items
-                    .iter()
-                    .map(|item| {
-                        let mut answer = Map::new();
-                        answer.insert("id".into(), json!(item.id));
-                        answer.insert("selectedOptions".into(), json!(item.selected));
-                        if let Some(custom) = &item.custom {
-                            answer.insert("customInput".into(), json!(custom));
-                        }
-                        Value::Object(answer)
-                    })
-                    .collect();
-                json!({"answers": items})
-            }
-            Self::Data(data) => json!({"data": data}),
-        }
-    }
-}
-
-/// Every hub call the browser makes besides the Lead stream, its status and a chat send.
+/// Room and operations calls. The Lead stream, chat sends and owner approvals have their own slots.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Call {
-    /// A room's posts, or with no room the posts of every room (the notice feed).
+    /// A page of exactly one room's history; alerts have a separate projection.
     Posts {
-        room: Option<String>,
+        room: String,
         page: Page,
     },
     Rooms,
+    Alerts { before: Option<i64> },
+    AlertRead { post: PostRef },
     MarkRead {
         room: String,
         upto: i64,
     },
     Release {
         room: String,
+        position: i64,
+        reason: String,
     },
     File {
         post: i64,
@@ -107,11 +62,11 @@ pub(crate) enum Call {
         offset: u64,
     },
     Answer {
+        post: PostRef,
         question: String,
         choice: Choice,
         request_id: String,
     },
-    Dialogs,
     InboxStatus,
     Panel,
     Mute {
@@ -127,10 +82,7 @@ pub(crate) enum Call {
         selector: String,
     },
     Jobs,
-    JobRun {
-        name: String,
-        request_id: String,
-    },
+    JobPreview { name: String },
     JobEnable {
         name: String,
         ack: bool,
@@ -147,38 +99,17 @@ pub(crate) enum Call {
     WorkerCheck {
         name: String,
     },
-    Limits {
-        refresh: bool,
-    },
+    Limits,
     Health,
     LeadStart,
-    LeadInterrupt,
     LeadInbox,
     LeadSettle {
-        index: usize,
+        inbox_id: i64,
+        delivery_id: String,
         confirm: bool,
-    },
-    DialogAnswer {
-        owner: DialogOwner,
-        dialog: String,
-        answer: DialogAnswer,
-        request_id: String,
     },
     Lanes,
     LaneRead {
-        key: String,
-    },
-    LanePause {
-        key: String,
-    },
-    LaneResume {
-        key: String,
-    },
-    LaneInterrupt {
-        key: String,
-        revision: Option<String>,
-    },
-    LaneClose {
         key: String,
     },
 }
@@ -189,20 +120,26 @@ impl Call {
         match self {
             Self::Posts { room, page } => {
                 let mut params = Map::new();
-                if let Some(room) = room {
-                    params.insert("room".into(), json!(room));
-                }
+                params.insert("room".into(), json!(room));
                 match page {
                     Page::Newest => {}
                     Page::After(after) => drop(params.insert("after".into(), json!(after))),
                     Page::Before(before) => drop(params.insert("before".into(), json!(before))),
+                    Page::Locate(id) | Page::Refresh(id) => {
+                        drop(params.insert("after".into(), json!(id - 1)));
+                    }
                 }
-                params.insert("limit".into(), json!(PAGE));
+                let limit = if matches!(page, Page::Refresh(_)) { 1 } else { PAGE };
+                params.insert("limit".into(), json!(limit));
                 (web::WEB_POSTS, Value::Object(params))
             }
             Self::Rooms => (web::WEB_ROOMS, json!({})),
+            Self::Alerts { before } => (web::WEB_ALERTS, before.map_or_else(|| json!({}), |id| json!({"before":id}))),
+            Self::AlertRead { post } => (web::WEB_ALERT_READ, json!({"room": post.room, "post": post.id})),
             Self::MarkRead { room, upto } => (web::WEB_READ, json!({"room": room, "upto": upto})),
-            Self::Release { room } => (web::WEB_RELEASE, json!({"room": room})),
+            Self::Release { room, position, reason } => (
+                web::WEB_RELEASE, json!({"room": room, "position": position, "reason": reason}),
+            ),
             Self::File {
                 post,
                 index,
@@ -212,21 +149,21 @@ impl Call {
                 json!({"post": post, "index": index, "offset": offset}),
             ),
             Self::Answer {
+                post,
                 question,
                 choice,
                 request_id,
             } => {
                 let params = match choice {
                     Choice::Option(option) => {
-                        json!({"question": question, "option": option, "request_id": request_id})
+                        json!({"room": post.room, "post": post.id, "question": question, "option": option, "request_id": request_id})
                     }
                     Choice::Text(text) => {
-                        json!({"question": question, "text": text, "request_id": request_id})
+                        json!({"room": post.room, "post": post.id, "question": question, "text": text, "request_id": request_id})
                     }
                 };
                 (web::WEB_ANSWER, params)
             }
-            Self::Dialogs => (web::WEB_DIALOGS, json!({})),
             Self::InboxStatus => (web::WEB_STATUS, json!({})),
             Self::Panel => (web::WEB_PANEL, json!({})),
             Self::Mute { minutes } => (web::WEB_MUTE, json!({"minutes": minutes})),
@@ -244,16 +181,13 @@ impl Call {
                 (web::WEB_MODEL_SET, with_lane(lane.as_deref(), params))
             }
             Self::Jobs => (web::JOB_LIST, json!({})),
-            Self::JobRun { name, request_id } => (
-                web::JOB_RUN,
-                json!({"name": name, "request_id": request_id}),
-            ),
+            Self::JobPreview { name } => (web::WEB_JOB_PREVIEW, json!({"name":name})),
             Self::JobEnable {
                 name,
                 ack,
                 request_id,
             } => (
-                web::JOB_ENABLE,
+                web::WEB_JOB_ENABLE,
                 json!({"name": name, "ack": ack, "request_id": request_id}),
             ),
             Self::JobDisable { name, request_id } => (
@@ -262,59 +196,22 @@ impl Call {
             ),
             Self::WorkerDoctor { name } => (web::WORKER_DOCTOR, json!({"name": name})),
             Self::WorkerCheck { name } => (web::WORKER_CHECK, json!({"name": name})),
-            Self::Limits { refresh } => (web::LIMITS, json!({"refresh": refresh})),
+            Self::Limits => (web::WEB_LIMITS, json!({})),
             Self::Health => (web::HEALTH, json!({})),
-            Self::LeadStart => (web::LEAD_START, json!({})),
-            Self::LeadInterrupt => (web::LEAD_INTERRUPT, json!({})),
+            Self::LeadStart => (web::WEB_LEAD_START, json!({})),
             Self::LeadInbox => (web::LEAD_INBOX, json!({})),
-            Self::LeadSettle { index, confirm } => (
+            Self::LeadSettle { inbox_id, delivery_id, confirm } => (
                 if *confirm {
                     web::LEAD_CONFIRM
                 } else {
                     web::LEAD_RELEASE
                 },
-                json!({"index": index}),
-            ),
-            Self::DialogAnswer {
-                owner: DialogOwner::Lead,
-                dialog,
-                answer,
-                request_id,
-            } => (
-                web::LEAD_ANSWER,
-                json!({"dialog": dialog, "answer": answer.to_value(), "request_id": request_id}),
-            ),
-            Self::DialogAnswer {
-                owner: DialogOwner::Lane(key),
-                dialog,
-                answer,
-                ..
-            } => (
-                web::LANE,
-                json!({"op": "answer", "key": key, "dialog": dialog, "answer": answer.to_value()}),
+                json!({"inbox_id": inbox_id, "delivery_id": delivery_id}),
             ),
             Self::Lanes => (web::LANE, json!({"op": "list"})),
             Self::LaneRead { key } => (
                 web::LANE,
                 json!({"op": "read", "key": key, "count": LANE_READ}),
-            ),
-            Self::LanePause { key } => (
-                web::LANE,
-                json!({"op": "pause", "key": key, "reason": PAUSE_REASON}),
-            ),
-            Self::LaneResume { key } => (web::LANE, json!({"op": "resume", "key": key})),
-            Self::LaneInterrupt { key, revision } => {
-                let mut params = Map::new();
-                params.insert("op".into(), json!("interrupt"));
-                params.insert("key".into(), json!(key));
-                if let Some(revision) = revision {
-                    params.insert("revision".into(), json!(revision));
-                }
-                (web::LANE, Value::Object(params))
-            }
-            Self::LaneClose { key } => (
-                web::LANE,
-                json!({"op": "close", "key": key, "note": CLOSE_NOTE}),
             ),
         }
     }
@@ -335,33 +232,24 @@ impl Call {
         matches!(
             self,
             Self::MarkRead { .. }
+                | Self::AlertRead { .. }
                 | Self::Release { .. }
                 | Self::Answer { .. }
                 | Self::Mute { .. }
                 | Self::SetModel { .. }
-                | Self::JobRun { .. }
+                | Self::JobPreview { .. }
                 | Self::JobEnable { .. }
                 | Self::JobDisable { .. }
                 | Self::LeadStart
-                | Self::LeadInterrupt
+                | Self::WorkerCheck { .. }
+                | Self::WorkerDoctor { .. }
                 | Self::LeadSettle { .. }
-                | Self::DialogAnswer { .. }
-                | Self::LanePause { .. }
-                | Self::LaneResume { .. }
-                | Self::LaneInterrupt { .. }
-                | Self::LaneClose { .. }
         )
     }
 
-    /// Milliseconds the page waits for the reply. Changes, worker checks and fresh limit reads
-    /// wait as long as the gate does for the hub.
+    /// Changes and a full worker diagnostic wait as long as the gate does for the hub.
     pub(crate) const fn deadline_ms(&self) -> f64 {
-        if self.mutates()
-            || matches!(
-                self,
-                Self::WorkerDoctor { .. } | Self::Limits { refresh: true }
-            )
-        {
+        if self.mutates() {
             35_000.0
         } else {
             10_000.0
@@ -374,8 +262,12 @@ impl Call {
             return false;
         }
         match (self, other) {
-            (Self::Posts { room: a, .. }, Self::Posts { room: b, .. }) => a == b,
+            (Self::Posts { room: a, page: p }, Self::Posts { room: b, page: q }) => {
+                a == b && p == q
+            }
             (Self::File { .. }, Self::File { .. }) => true,
+            (Self::Models { lane: a }, Self::Models { lane: b }) => a == b,
+            (Self::Alerts { before:a }, Self::Alerts { before:b }) => a == b,
             _ => std::mem::discriminant(self) == std::mem::discriminant(other),
         }
     }
@@ -384,15 +276,13 @@ impl Call {
     /// disabled while any change of it is in flight.
     pub(crate) fn target(&self) -> String {
         match self {
-            Self::DialogAnswer { owner, dialog, .. } => format!("dialog:{owner:?}:{dialog}"),
             Self::Answer { question, .. } => format!("question:{question}"),
-            Self::JobRun { name, .. }
+            Self::LeadSettle { inbox_id, .. } => format!("receipt:{inbox_id}"),
+            Self::Release { room, .. } => format!("hold:{room}"),
+            Self::WorkerDoctor { name } | Self::WorkerCheck { name } => format!("worker:{name}"),
+            Self::JobPreview { name }
             | Self::JobEnable { name, .. }
             | Self::JobDisable { name, .. } => format!("job:{name}"),
-            Self::LanePause { key }
-            | Self::LaneResume { key }
-            | Self::LaneInterrupt { key, .. }
-            | Self::LaneClose { key } => format!("lane:{key}"),
             Self::SetModel { lane, .. } => format!("model:{lane:?}"),
             Self::Mute { .. } => "mute".into(),
             other => format!("{other:?}"),
@@ -402,14 +292,14 @@ impl Call {
     /// What the call does, in the owner's words, for notices about it.
     pub(crate) const fn label(&self) -> &'static str {
         match self {
-            Self::Posts { room: Some(_), .. } => "대화 내역 읽기",
-            Self::Posts { room: None, .. } => "알림 읽기",
+            Self::Posts { .. } => "대화 내역 읽기",
             Self::Rooms => "대화방 목록 읽기",
+            Self::Alerts { .. } => "알림 기록 읽기",
+            Self::AlertRead { .. } => "알림 읽음 표시",
             Self::MarkRead { .. } => "읽음 표시",
             Self::Release { .. } => "대화방 보류 해제",
             Self::File { .. } => "첨부 파일 받기",
             Self::Answer { .. } => "질문에 답하기",
-            Self::Dialogs => "승인 요청 읽기",
             Self::InboxStatus => "웹 수신함 상태 읽기",
             Self::Panel => "운영 요약 읽기",
             Self::Mute { minutes: 0 } => "알림 다시 켜기",
@@ -417,25 +307,19 @@ impl Call {
             Self::Models { .. } => "모델 목록 읽기",
             Self::SetModel { .. } => "모델 변경",
             Self::Jobs => "작업 목록 읽기",
-            Self::JobRun { .. } => "작업 시험 실행",
+            Self::JobPreview { .. } => "작업 미리보기",
             Self::JobEnable { .. } => "작업 재개",
             Self::JobDisable { .. } => "작업 보류",
             Self::WorkerDoctor { .. } => "워커 정밀 점검",
             Self::WorkerCheck { .. } => "워커 다시 확인",
-            Self::Limits { .. } => "사용량 한도 읽기",
+            Self::Limits => "저장된 사용량 한도 읽기",
             Self::Health => "상태 점검 읽기",
             Self::LeadStart => "Lead 시작",
-            Self::LeadInterrupt => "Lead 작업 중단",
             Self::LeadInbox => "Lead 수신함 읽기",
             Self::LeadSettle { confirm: true, .. } => "전달 확인",
             Self::LeadSettle { confirm: false, .. } => "다시 전달",
-            Self::DialogAnswer { .. } => "승인 요청 답하기",
             Self::Lanes => "Lane 목록 읽기",
             Self::LaneRead { .. } => "Lane 출력 읽기",
-            Self::LanePause { .. } => "Lane 일시정지",
-            Self::LaneResume { .. } => "Lane 재개",
-            Self::LaneInterrupt { .. } => "Lane 작업 중단",
-            Self::LaneClose { .. } => "Lane 닫기",
         }
     }
 }
@@ -447,24 +331,86 @@ fn with_lane(lane: Option<&str>, mut params: Map<String, Value>) -> Value {
     Value::Object(params)
 }
 
-/// `web.send` to `room`, checked like every other call.
-///
-/// # Errors
-/// The gate's refusal of these params.
-pub(crate) fn send_request(
-    room: &str,
-    text: &str,
-    request_id: &str,
-) -> Result<(&'static str, Value), String> {
-    let params = json!({"room": room, "text": text, "request_id": request_id});
-    web::admit(web::WEB_SEND, &params)
-        .map(|()| (web::WEB_SEND, params))
-        .map_err(|refusal| refusal.message)
+/// A server-issued room and post identity, never inferred from visible text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PostRef {
+    pub(crate) room: String,
+    pub(crate) id: i64,
+}
+
+impl PostRef {
+    pub(crate) fn parse(reference: &str) -> Option<Self> {
+        let (room, id) = reference.strip_prefix("web:")?.split_once('/')?;
+        let post = id.parse::<i64>().ok()?;
+        if post <= 0 || post.to_string() != id || !valid_room(room) {
+            return None;
+        }
+        Some(Self { room: room.into(), id: post })
+    }
+
+    pub(crate) fn wire(&self) -> String {
+        format!("web:{}/{}", self.room, self.id)
+    }
+}
+
+/// Persist only the source identity and attachment fingerprints, not file contents.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub(crate) struct Draft {
+    pub(crate) text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) files: Vec<FileIdentity>,
+}
+
+impl Draft {
+    pub(crate) fn summary(&self) -> &str {
+        if !self.text.is_empty() {
+            &self.text
+        } else if self.files.is_empty() {
+            "인용한 메시지"
+        } else {
+            "첨부 파일"
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub(crate) struct FileIdentity {
+    pub(crate) name: String,
+    pub(crate) mime: String,
+    pub(crate) sha256: String,
+}
+
+/// One prepared message. Encoded bytes are kept only for the active send.
+pub(crate) struct SendMessage {
+    pub(crate) room: String,
+    pub(crate) draft: Draft,
+    pub(crate) encoded_files: Vec<String>,
+}
+
+impl SendMessage {
+    pub(crate) fn request(&self, request_id: &str) -> Result<(&'static str, Value), String> {
+        let mut params = json!({
+            "room": self.room, "text": self.draft.text, "request_id": request_id,
+        });
+        if let Some(reference) = &self.draft.reply_to {
+            params["reply_to"] = json!(reference);
+        }
+        if !self.draft.files.is_empty() {
+            params["files"] = self.draft.files.iter().zip(&self.encoded_files)
+                .map(|(file, base64)| json!({"name": file.name, "mime": file.mime, "base64": base64}))
+                .collect::<Vec<_>>().into();
+        }
+        web::admit(web::WEB_SEND, &params)
+            .map(|()| (web::WEB_SEND, params))
+            .map_err(|refusal| refusal.message)
+    }
 }
 
 /// Whether `room` is a room name the gate admits.
 pub(crate) fn valid_room(room: &str) -> bool {
-    web::admit(web::WEB_RELEASE, &json!({"room": room})).is_ok()
+    web::admit(web::WEB_POSTS, &json!({"room": room})).is_ok()
 }
 
 /// A random client request ID, or `None` when the browser has no crypto source.
@@ -493,7 +439,7 @@ pub(crate) fn error_text(error: &proto::ErrorBody) -> String {
 
 // Replies. Fields the browser does not show are ignored; absent optional fields default.
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum PostKind {
     Owner,
@@ -505,7 +451,7 @@ pub(crate) enum PostKind {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Mark {
     Seen,
@@ -514,7 +460,7 @@ pub(crate) enum Mark {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum QuestionState {
     Open,
@@ -525,7 +471,7 @@ pub(crate) enum QuestionState {
     Other,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
 pub(crate) struct FileRef {
     pub(crate) index: u32,
     pub(crate) name: String,
@@ -535,7 +481,7 @@ pub(crate) struct FileRef {
     pub(crate) bytes: u64,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
 pub(crate) struct QuestionRef {
     pub(crate) id: String,
     #[serde(default)]
@@ -543,6 +489,12 @@ pub(crate) struct QuestionRef {
     #[serde(default)]
     pub(crate) recommended: Option<i64>,
     pub(crate) state: QuestionState,
+}
+
+impl QuestionRef {
+    pub(crate) fn recommends(&self, number: usize) -> bool {
+        self.recommended.and_then(|r| usize::try_from(r).ok()) == Some(number)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -570,6 +522,10 @@ pub(crate) struct Post {
     /// The thread room a lane post opens.
     #[serde(default)]
     pub(crate) thread: Option<String>,
+    #[serde(default)]
+    pub(crate) reply_to: Option<String>,
+    #[serde(default)]
+    pub(crate) request_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -602,6 +558,8 @@ pub(crate) struct Room {
     pub(crate) last_ms: Option<i64>,
     #[serde(default)]
     pub(crate) held: Option<String>,
+    #[serde(default)]
+    pub(crate) hold_position: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -631,77 +589,6 @@ pub(crate) struct FileChunk {
 pub(crate) struct AnswerReply {
     #[serde(default)]
     pub(crate) outcome: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum DialogKind {
-    Approval,
-    Confirm,
-    Select,
-    Input,
-    Editor,
-    Ask,
-    Form,
-    #[serde(other)]
-    Unsupported,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub(crate) struct DialogQuestion {
-    pub(crate) id: String,
-    #[serde(rename = "question", default)]
-    pub(crate) text: String,
-    #[serde(default)]
-    pub(crate) options: Vec<String>,
-    #[serde(default)]
-    pub(crate) multi: bool,
-    #[serde(default)]
-    pub(crate) recommended: Option<usize>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub(crate) struct Dialog {
-    pub(crate) id: String,
-    #[serde(default)]
-    pub(crate) title: Option<String>,
-    #[serde(default)]
-    pub(crate) message: Option<String>,
-    pub(crate) kind: DialogKind,
-    #[serde(default)]
-    pub(crate) options: Option<Vec<String>>,
-    #[serde(default)]
-    pub(crate) secret: bool,
-    #[serde(default)]
-    pub(crate) questions: Option<Vec<DialogQuestion>>,
-    #[serde(default)]
-    pub(crate) html: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub(crate) struct DialogEntry {
-    pub(crate) owner: String,
-    #[serde(default)]
-    pub(crate) lane: Option<String>,
-    #[serde(default)]
-    pub(crate) room: Option<String>,
-    pub(crate) dialog: Dialog,
-}
-
-impl DialogEntry {
-    /// Where its answer goes; `None` for an owner the browser does not know.
-    pub(crate) fn owner(&self) -> Option<DialogOwner> {
-        match (self.owner.as_str(), &self.lane) {
-            ("lead", _) => Some(DialogOwner::Lead),
-            ("lane", Some(key)) => Some(DialogOwner::Lane(key.clone())),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct Dialogs {
-    pub(crate) dialogs: Vec<DialogEntry>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -812,6 +699,7 @@ pub(crate) struct VoiceLine {
 #[serde(default)]
 pub(crate) struct Panel {
     pub(crate) version: String,
+    pub(crate) lead_can_start: bool,
     pub(crate) level: String,
     pub(crate) summary: String,
     pub(crate) reasons: String,
@@ -850,6 +738,8 @@ pub(crate) struct Job {
     pub(crate) kind: String,
     pub(crate) trigger: String,
     pub(crate) enabled: bool,
+    pub(crate) web_enable: bool,
+    pub(crate) consumed: bool,
     pub(crate) dry_run: bool,
     pub(crate) state: String,
     pub(crate) held: bool,
@@ -935,6 +825,8 @@ pub(crate) struct InboxHealth {
 #[serde(default)]
 pub(crate) struct InboxEntry {
     pub(crate) index: usize,
+    pub(crate) inbox_id: i64,
+    pub(crate) delivery_id: Option<String>,
     pub(crate) state: String,
     pub(crate) sender: String,
     pub(crate) queued_ms: i64,
@@ -951,6 +843,7 @@ pub(crate) struct Lane {
     pub(crate) state: String,
     pub(crate) status: String,
     pub(crate) revision: Option<String>,
+    pub(crate) session_id: Option<String>,
     pub(crate) held_by: Option<String>,
     pub(crate) reason: Option<String>,
     pub(crate) continue_with: Option<String>,

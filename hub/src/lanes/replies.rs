@@ -6,13 +6,15 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use super::{Lanes, Posted};
+use super::reopen::{Override, ReopenRequest};
+use super::web_view::Target;
 use crate::host::Runtime;
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::store::host::episode::Episode;
 
 #[derive(Default)]
 pub(super) struct Reply {
-    first: Option<oneshot::Sender<String>>,
+    first: Option<oneshot::Sender<Result<String, String>>>,
     continuing: bool,
     pub(super) begun: bool,
 }
@@ -25,7 +27,7 @@ impl Reply {
     fn send(&mut self, text: String) -> bool {
         self.first
             .take()
-            .is_some_and(|first| first.send(text).is_ok())
+            .is_some_and(|first| first.send(Ok(text)).is_ok())
     }
 
     pub(super) fn recovering(
@@ -52,16 +54,8 @@ impl<R: Runtime> Lanes<R> {
         self: &Arc<Self>,
         key: &str,
         note: Option<&str>,
-        owner: Option<super::reopen::Override>,
+        owner: Option<Override>,
     ) -> Result<String, String> {
-        let (first, answer) = oneshot::channel();
-        let mut reply = Reply {
-            first: Some(first),
-            continuing: false,
-            begun: false,
-        };
-        let lanes = Arc::clone(self);
-        let key = key.to_string();
         let note = match &owner {
             Some(request) => Some(format!(
                 "{}; owner {}: {}",
@@ -71,13 +65,35 @@ impl<R: Runtime> Lanes<R> {
             )),
             None => note.map(str::to_string),
         };
+        self.reopen_request(key.to_string(), note, ReopenRequest::Native(owner)).await
+    }
+
+    pub(super) async fn reopen_web(self: &Arc<Self>, target: Target, note: Option<&str>) -> Result<String, String> {
+        self.reopen_request(target.key.clone(), note.map(str::to_string), ReopenRequest::Web(target)).await
+    }
+
+    async fn reopen_request(self: &Arc<Self>, key: String, note: Option<String>, request: ReopenRequest) -> Result<String, String> {
+        let (first, answer) = oneshot::channel();
+        let mut reply = Reply {
+            first: Some(first),
+            continuing: false,
+            begun: false,
+        };
+        let lanes = Arc::clone(self);
+        let web = matches!(request, ReopenRequest::Web(_));
         tokio::spawn(async move {
             let result = lanes
-                .reopen_task(&key, note.as_deref(), owner, &mut reply)
+                .reopen_task(&key, note.as_deref(), request, &mut reply)
                 .await;
             let (resumed, text) = match result {
                 Ok(text) => (true, text),
                 Err(why) => {
+                    if web && !reply.begun {
+                        if let Some(first) = reply.first.take() {
+                            drop(first.send(Err(why)));
+                        }
+                        return;
+                    }
                     if reply.begun
                         && !lanes
                             .starts
@@ -101,7 +117,7 @@ impl<R: Runtime> Lanes<R> {
         });
         answer
             .await
-            .map_err(|_| "the lifecycle request ended without an answer; work is retained".into())
+            .map_err(|_| "the lifecycle request ended without an answer; work is retained".to_string())?
     }
 
     async fn reopen_refused(&self, key: &str, why: &str) {

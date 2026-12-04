@@ -22,6 +22,9 @@
 
 mod support;
 
+#[path = "contract_session/web.rs"]
+mod web;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};

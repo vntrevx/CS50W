@@ -8,6 +8,7 @@
 //! claims completion and registers worktrees for itself (LANE req. 1, 53; OPC-57).
 
 mod alerts;
+mod approvals;
 pub(crate) mod attach;
 pub(crate) mod board;
 pub(crate) mod checks;
@@ -31,6 +32,9 @@ mod starts;
 mod startup;
 mod status;
 mod supervisor;
+pub(crate) mod web_actions;
+pub(crate) mod web_view;
+pub(crate) mod web_workspace;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -156,7 +160,7 @@ pub(crate) struct Lanes<R: Runtime> {
     spend: Mutex<HashMap<String, crate::omp::transcript::SpendTree>>,
     /// Wakes oversight early (a report, a state change, a claim).
     pub(crate) nudge: Notify,
-    /// Wakes the Discord relay when a lane's dialog opens or closes, for its eval approval cards.
+    /// Wakes the web inbox when a lane's eval approval opens or closes.
     pub(crate) approvals: Notify,
     /// Spawn to kickoff confirmed (plan milestone 3a measure).
     pub(crate) start_latency: Latency,
@@ -166,6 +170,18 @@ pub(crate) struct Lanes<R: Runtime> {
     pub(crate) resumed: OnceLock<Vec<String>>,
     /// Set at hub stop: no lane is reattached or started by itself any more.
     starts: starts::Starts,
+}
+
+/// Reserves the lane key across both the immediate open and the offline queue write.
+struct Opening<'a> {
+    keys: &'a Mutex<Vec<String>>,
+    key: &'a str,
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.keys.lock().unwrap_or_else(PoisonError::into_inner).retain(|k| k != self.key);
+    }
 }
 
 fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -1138,6 +1154,9 @@ impl<R: Runtime> Lanes<R> {
         p::KICKOFF.clear(&mut stored);
         p::MESSAGE.clear(&mut stored);
         let open: OpenInput = p::parse::<OpenInput>(&stored).map_err(|e| format!("open: {e}"))?;
+        if open.request_id.as_deref().is_some_and(|id| id.starts_with('\0')) {
+            return Err("invalid lane open request ID".into());
+        }
         let config = self.cfg();
         let mut valid = record::validate(&open, &config.lanes)?;
         valid.owner_word = self.owner_word(input).await?;
@@ -1149,27 +1168,6 @@ impl<R: Runtime> Lanes<R> {
                 "brief": record::kickoff(&preview_rec, &[]),
                 "warnings": valid.warnings,
             }));
-        }
-        if let Some(queued) = self
-            .wait_for_worker(
-                &open,
-                &valid,
-                &mut stored,
-                thread_from.as_deref(),
-                kickoff.as_deref(),
-            )
-            .await?
-        {
-            return Ok(queued);
-        }
-        if docs::get::<queue::Queued>(&self.env.store, docs::QUEUED, &valid.key)
-            .await?
-            .is_some_and(|(q, _)| q.reserves())
-        {
-            return Err(format!(
-                "the key {} is reserved by a queued launch; start it with op start",
-                valid.key
-            ));
         }
         let digest = record::digest(&open);
         if let Some(rid) = &open.request_id {
@@ -1199,14 +1197,34 @@ impl<R: Runtime> Lanes<R> {
             }
             opening.push(valid.key.clone());
         }
-        let result = self
+        let _opening = Opening { keys: &self.opening, key: &open.key };
+        if docs::get::<queue::Queued>(&self.env.store, docs::QUEUED, &valid.key)
+            .await?
+            .is_some_and(|(q, _)| q.reserves())
+        {
+            return Err(format!(
+                "the key {} is reserved by a queued launch; start it with op start",
+                valid.key
+            ));
+        }
+        if self.row(&valid.key).await?.is_some() {
+            return Err(format!("the key {} is already used by a lane", valid.key));
+        }
+        if let Some(queued) = self
+            .wait_for_worker(
+                &open,
+                &valid,
+                &mut stored,
+                thread_from.as_deref(),
+                kickoff.as_deref(),
+            )
+            .await?
+        {
+            return Ok(queued);
+        }
+        let (outcome, note) = self
             .open_one(valid, open.request_id.clone(), digest, thread_from, kickoff)
-            .await;
-        self.opening
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|k| k != &open.key);
-        let (outcome, note) = result?;
+            .await?;
         Ok(match note {
             Some(note) => json!({ "key": open.key, "outcome": outcome, "worker": note }),
             None => json!({ "key": open.key, "outcome": outcome }),
@@ -1257,6 +1275,8 @@ impl<R: Runtime> Lanes<R> {
             grants: Vec::new(),
             last_block: None,
             doubt: None,
+            web_checks: Vec::new(),
+            web_output: Vec::new(),
             watch: record::Watch {
                 round_ms: now,
                 ..record::Watch::default()
@@ -1304,18 +1324,26 @@ impl<R: Runtime> Lanes<R> {
         if valid.worker.is_none() && !valid.cwd.is_dir() {
             return Err(format!("{} is not a directory", valid.cwd.display()));
         }
+        let scoped_file = rec.checks.iter().any(|check| matches!(check, checks::Signal::WorkspaceFile { .. }));
         if let Some(worker) = &valid.worker {
             let prepared = self.prepare(&valid, worker).await?;
             rec.cwd.clone_from(&prepared.cwd);
             rec.worktrees.push(prepared.cwd.clone());
             note = Some(prepared.note());
         } else if let Some(w) = &valid.worktree {
-            git::add_worktree(&valid.cwd, &w.path, &w.branch, &w.base).await?;
+            git::add_worktree(&valid.cwd, &w.path, &w.branch, &w.base, scoped_file).await?;
             // Ownership keeps the path as given; checks resolve it where it is used. The lane works
             // in its own worktree, stored canonical like any working directory.
             rec.worktrees.push(w.path.clone());
             if let Ok(real) = std::fs::canonicalize(&w.path) {
                 rec.cwd = real.display().to_string();
+            }
+        }
+        for check in &rec.checks {
+            if let checks::Signal::WorkspaceFile { path } = check
+                && web_workspace::file_exists(&rec.place(), Path::new(&rec.cwd), path).await?
+            {
+                return Err("the completion file must not already exist when the lane starts".into());
             }
         }
         // Record first, then spawn (LANE req. 15c).
@@ -1338,6 +1366,7 @@ impl<R: Runtime> Lanes<R> {
                     request_id: rid.clone(),
                     digest,
                     key: rec.key.clone(),
+                    reserve: false,
                 })
                 .await;
         }
@@ -1451,30 +1480,28 @@ impl<R: Runtime> Lanes<R> {
             state: state.to_string(),
             thread,
         };
-        self.env
-            .store
-            .lanes(journal("pending", None))
-            .await
-            .map_err(|e| e.to_string())?;
+        let stored = |result: LaneDone| match result {
+            LaneDone::Done => Ok(()),
+            LaneDone::Refused(why) => Err(why),
+            other => Err(format!("unexpected thread journal receipt: {other:?}")),
+        };
+        stored(
+            self.env.store.lanes(journal("pending", None)).await.map_err(|e| e.to_string())?
+        )?;
         let title = format!("[working] {title}");
         let cut: String = title.chars().take(100).collect();
         match self.env.threads.create(room, message, &cut).await {
             Ok(thread) => {
-                self.env
-                    .store
-                    .lanes(journal("confirmed", Some(thread.clone())))
-                    .await
-                    .map_err(|e| e.to_string())?;
+                stored(
+                    self.env.store.lanes(journal("confirmed", Some(thread.clone())))
+                        .await.map_err(|e| e.to_string())?
+                )?;
                 Ok(format!("web:{thread}"))
             }
             Err((false, why)) => {
-                let _ = self
-                    .env
-                    .store
-                    .lanes(LaneWrite::JournalDrop {
-                        source: source.to_string(),
-                    })
-                    .await;
+                self.env.store.lanes(LaneWrite::JournalDrop { source: source.to_string() })
+                    .await.map_err(|e| format!("thread not created: {why}; journal retained: {e}"))
+                    .and_then(stored)?;
                 Err(format!("thread not created: {why}"))
             }
             Err((true, why)) => Err(format!("thread creation uncertain, left pending: {why}")),

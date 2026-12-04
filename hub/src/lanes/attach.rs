@@ -1,4 +1,4 @@
-//! Files posted as Discord attachments (EVR req. 64-69): a lane's report carries them into its
+//! Files posted as web attachments: a lane's report carries them into its
 //! thread, the lead's answer to an owner message into the room that answer goes to. A file is
 //! checked when it is named (inside a directory the session may post from, no hidden,
 //! secret-named or dependency directory on the way, an allowed kind, the size cap, no
@@ -13,9 +13,9 @@ use super::Lanes;
 use super::record::Record;
 use crate::host::Runtime;
 
-/// Files one message carries at most (Discord's limit).
+/// Files one outgoing message carries at most.
 pub(crate) const COUNT_MAX: usize = 10;
-/// All files of one message together: Discord takes 25 MiB per request, the text included.
+/// Total bytes of outgoing files in one message.
 const TOTAL_MAX: u64 = 24 * 1024 * 1024;
 const DEPENDENCY_DIRS: [&str; 6] = [
     "node_modules",

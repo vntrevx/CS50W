@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 /// supplied hub socket. Send complete hub replies for the given request ID, one
 /// JSON object per string without a newline, up to [`proto::MAX_LINE`] bytes each.
 /// Await sends for backpressure. The future is dropped when the browser disconnects.
+/// The gateway projects private dialog data before forwarding replies to the browser.
 ///
 /// # Errors
 /// Returns an error for invalid flags, unavailable configuration or web assets,

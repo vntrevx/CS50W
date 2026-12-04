@@ -54,17 +54,16 @@ pub(crate) async fn add_worktree(
     path: &str,
     branch: &str,
     base: &str,
+    scoped: bool,
 ) -> Result<(), String> {
-    if Path::new(path).exists() {
-        return Err(format!("the worktree path {path} exists"));
+    match Path::new(path).symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot check worktree path {path}: {e}")),
+        Ok(_) => return Err(format!("the worktree path {path} exists")),
     }
-    let (ok, _) = git(
-        &Place::Local,
-        repo,
-        &["worktree", "add", "-b", branch, path, base],
-        LOCAL,
-    )
-    .await?;
+    let args = ["worktree", "add", "-b", branch, path, base];
+    let safe = ["-c", "core.hooksPath=/dev/null", "worktree", "add", "-b", branch, "--", path, base];
+    let (ok, _) = git(&Place::Local, repo, if scoped { &safe[..] } else { &args[..] }, LOCAL).await?;
     if ok {
         Ok(())
     } else {

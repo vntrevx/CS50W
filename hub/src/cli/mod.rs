@@ -2,6 +2,7 @@
 
 mod args;
 mod client;
+mod doctor;
 mod home;
 mod install;
 mod lead;
@@ -149,6 +150,9 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Failure> {
 
 fn execute(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
     let as_json = p.flag("--json");
+    if p.is(&["doctor"]) {
+        return doctor::run(paths, as_json);
+    }
     if p.is(&["config", "check"]) {
         let file = p
             .value("--file")

@@ -284,6 +284,20 @@ pub(crate) struct Reply {
 }
 
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Reply, RpcError>>>>>;
+
+/// A reserved write slot for a decision that must be validated after waiting for stdin.
+pub(crate) struct SendSlot<'a> {
+    writer: tokio::sync::MutexGuard<'a, Option<Writer>>,
+    physical: usize,
+}
+
+impl SendSlot<'_> {
+    pub(crate) async fn send(mut self, frame: &Map<String, Value>) -> Result<(), RpcError> {
+        let line = encode_line(frame, self.physical)?;
+        let writer = self.writer.as_mut().ok_or(RpcError::Closed)?;
+        write_line(writer, &line, WRITE_TIMEOUT).await
+    }
+}
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// An rpc-ui connection.
@@ -518,6 +532,16 @@ impl Rpc {
         self.write(&line, WRITE_TIMEOUT).await
     }
 
+    pub(crate) async fn reserve_send(&self) -> Result<SendSlot<'_>, RpcError> {
+        let writer = timeout(WRITE_TIMEOUT, self.writer.lock())
+            .await
+            .map_err(|_| RpcError::Timeout("reserve stdin"))?;
+        if writer.is_none() || self.closed() {
+            return Err(RpcError::Closed);
+        }
+        Ok(SendSlot { writer, physical: self.physical })
+    }
+
     /// Whether OMP's output ended (the reader task stopped).
     pub(crate) fn closed(&self) -> bool {
         self.reader.is_finished()
@@ -526,13 +550,7 @@ impl Rpc {
     async fn write(&self, line: &[u8], within: Duration) -> Result<(), RpcError> {
         let mut guard = self.writer.lock().await;
         let writer = guard.as_mut().ok_or(RpcError::Closed)?;
-        timeout(within, async {
-            writer.write_all(line).await?;
-            writer.flush().await
-        })
-        .await
-        .map_err(|_| RpcError::Timeout("write to stdin"))?
-        .map_err(|e| RpcError::Io(e.to_string()))
+        write_line(writer, line, within).await
     }
 
     /// Closes stdin, OMP's signal to drain and exit. The reader task keeps draining stdout until OMP
@@ -549,6 +567,16 @@ impl Rpc {
         // cleanup authority if a pipe or remote connection cannot finish its shutdown.
         let _ = timeout(Duration::from_secs(1), close).await;
     }
+}
+
+async fn write_line(writer: &mut Writer, line: &[u8], within: Duration) -> Result<(), RpcError> {
+    timeout(within, async {
+        writer.write_all(line).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| RpcError::Timeout("write to stdin"))?
+    .map_err(|e| RpcError::Io(e.to_string()))
 }
 
 impl Drop for Rpc {

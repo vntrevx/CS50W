@@ -1,8 +1,11 @@
 //! The Cataly workspace in a browser, connected to the owner's hub through the gate.
 
+mod alerts_page;
+mod approvals;
 #[path = "../../../hub/src/sys/base64.rs"]
 mod base64;
 mod board;
+mod lane_board;
 mod link;
 mod ops;
 mod socket;

@@ -47,6 +47,38 @@ const NOTES_MAX: usize = 64;
 /// Longest note text, in characters.
 pub(crate) const NOTE_TEXT_MAX: usize = 2000;
 
+/// Browser voice text is plain text and may contain provider diagnostics or old retained notes.
+pub(crate) fn display(text: &str) -> String {
+    use crate::sys::secrets::{MASK, mask_all};
+    static URL: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\b(?:https?|wss?)://[^\s<>"'`]+"#).ok()
+    });
+    let Some(url) = URL.as_ref() else {
+        return MASK.into();
+    };
+    let clean: String = text
+        .trim()
+        .chars()
+        .filter(|&c| {
+            matches!(c, '\n' | '\t')
+                || !(c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        })
+        .collect();
+    let urls = url.replace_all(&clean, |c: &regex::Captures<'_>| {
+        let found = c.get(0).map_or("", |m| m.as_str());
+        let authority = found
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split('/').next())
+            .unwrap_or_default();
+        if found.contains(['?', '#', '\\']) || authority.contains('@') {
+            MASK.to_string()
+        } else {
+            found.to_string()
+        }
+    });
+    mask_all(&urls).chars().take(NOTE_TEXT_MAX).collect()
+}
+
 /// The stored form of a ledger row.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +89,15 @@ struct DayDoc {
     /// Today's cap notice went out (VOICE req. 82).
     #[serde(default)]
     notice: bool,
+}
+
+impl DayDoc {
+    fn sound(&self) -> bool {
+        self.speech_seconds.is_finite()
+            && self.speech_seconds >= 0.0
+            && self.spend_usd.is_finite()
+            && self.spend_usd >= 0.0
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,9 +155,12 @@ impl<R: Runtime> HubVoice<R> {
             .map_err(ledger_error)?;
         docs.into_iter()
             .map(|d| {
-                serde_json::from_str::<DayDoc>(&d.body)
-                    .map(|row| (d.id.clone(), d.version, row))
-                    .map_err(|e| LedgerError(format!("ledger row {} is damaged: {e}", d.id)))
+                let row = serde_json::from_str::<DayDoc>(&d.body)
+                    .map_err(|e| LedgerError(format!("ledger row {} is damaged: {e}", d.id)))?;
+                if !row.sound() {
+                    return Err(LedgerError(format!("ledger row {} is damaged", d.id)));
+                }
+                Ok((d.id, d.version, row))
             })
             .collect()
     }
@@ -142,19 +186,13 @@ impl<R: Runtime> HubVoice<R> {
             ),
             None => (DayDoc::default(), 0),
         };
-        let sound = |r: &DayDoc| {
-            r.speech_seconds.is_finite()
-                && r.speech_seconds >= 0.0
-                && r.spend_usd.is_finite()
-                && r.spend_usd >= 0.0
-        };
-        if !sound(&row) {
+        if !row.sound() {
             return Err(LedgerError(format!("ledger row {day} is damaged")));
         }
         if !change(&mut row) {
             return Ok(false);
         }
-        if !sound(&row) {
+        if !row.sound() {
             return Err(LedgerError(
                 "refused a ledger write that is not sound".into(),
             ));
@@ -240,15 +278,25 @@ impl<R: Runtime> HubVoice<R> {
             .read(|r| r.coord_all(NOTE))
             .await
             .map_err(|e| e.to_string())?;
+        let checks = self.config.borrow().outgoing.clone();
         docs.into_iter()
             .filter_map(|d| {
                 let id = d.id.parse::<i64>().ok()?;
                 (id > after).then_some((id, d))
             })
+            .take(NOTES_MAX)
             .map(|(id, d)| {
                 let note: NoteDoc = serde_json::from_str(&d.body)
-                    .map_err(|e| format!("voice note {id} is damaged: {e}"))?;
-                Ok(json!({"id": id, "at_ms": d.at_ms, "text": note.text}))
+                    .map_err(|_| format!("voice note {id} is damaged"))?;
+                let text = display(&note.text);
+                let text = if text.trim().is_empty()
+                    || crate::relay::text::check(&text, &checks).is_err()
+                {
+                    "[voice note withheld by outgoing text policy]".into()
+                } else {
+                    text
+                };
+                Ok(json!({"id": id, "at_ms": d.at_ms, "text": text}))
             })
             .collect()
     }
@@ -416,13 +464,13 @@ impl<R: Runtime> VoiceHost for HubVoice<R> {
     }
 
     async fn post(&self, text: &str) -> Result<(), String> {
-        let text: String = text.trim().chars().take(NOTE_TEXT_MAX).collect();
+        let text = display(text);
         if text.is_empty() {
             return Err("an empty note is refused".into());
         }
         let checks = self.config.borrow().outgoing.clone();
         crate::relay::text::check(&text, &checks)
-            .map_err(|e| format!("refused by the outgoing text checks: {e}"))?;
+            .map_err(|_| "refused by the outgoing text checks".to_string())?;
         let kept = self
             .store
             .read(|r| r.coord_all(NOTE))
@@ -506,14 +554,15 @@ impl<R: Runtime> VoiceHost for HubVoice<R> {
         match doc {
             None => Ok(None),
             Some(d) => serde_json::from_str::<HoldDoc>(&d.body)
-                .map(|h| Some(h.reason))
-                .map_err(|e| LedgerError(format!("the voice hold record is damaged: {e}"))),
+                .map(|h| Some(display(&h.reason)))
+                .map_err(|_| LedgerError("the voice hold record is damaged".into())),
         }
     }
 
     async fn hold(&self, reason: &str) -> Result<(), LedgerError> {
+        let reason = display(reason);
         let doc = serde_json::to_string(&HoldDoc {
-            reason: reason.into(),
+            reason: reason.clone(),
         })
         .map_err(ledger_error)?;
         log::warn("voice held", &[("reason", &reason)]);

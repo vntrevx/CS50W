@@ -373,30 +373,12 @@ async fn from_folder(
 
 /// A first install here. State a removed install left behind is kept, so its store is checked too.
 async fn first_install(l: &Layout, paths: &Paths, staged: Staged, say: Say) -> Outcome {
-    let report = match release::candidate_report(&staged.binary()).await {
-        Ok(report) => Some(report),
-        Err(error) => match layout_ops::store_floor(&paths.db_file()) {
-            Ok(None) => None,
-            Ok(Some(_)) => {
-                staged.discard();
-                return Outcome::Held(format!(
-                    "{error}; the retained store cannot be checked; nothing was installed"
-                ));
-            }
-            Err(error) => {
-                staged.discard();
-                return Outcome::Held(format!("{error}; nothing was installed"));
-            }
-        },
-    };
-    if let Some(r) = &report
-        && let Err(why) = store_preflight(paths, r, release::VERSION)
-    {
+    if let Err(why) = store_preflight(paths, &staged.report, release::VERSION) {
         staged.discard();
         return Outcome::Held(why);
     }
-    let minimum = report.map_or_default(|r| r.omp_minimum);
-    let _ = omp_gate(&minimum, true, say).await;
+    let minimum = &staged.report.omp_minimum;
+    let _ = omp_gate(minimum, true, say).await;
     let version = staged.record.version.clone();
     let result = layout_ops::place(l, staged)
         .and_then(|_| layout_ops::switch(l, &version))
@@ -425,18 +407,11 @@ async fn switch_to(
     restart: bool,
     say: Say,
 ) -> Outcome {
-    let report = match release::candidate_report(&staged.binary()).await {
-        Ok(r) => r,
-        Err(e) => {
-            staged.discard();
-            return Outcome::Held(e);
-        }
-    };
-    if let Err(o) = omp_gate(&report.omp_minimum, false, say).await {
+    if let Err(o) = omp_gate(&staged.report.omp_minimum, false, say).await {
         staged.discard();
         return o;
     }
-    if let Err(why) = store_preflight(paths, &report, current) {
+    if let Err(why) = store_preflight(paths, &staged.report, current) {
         staged.discard();
         return Outcome::Held(why);
     }
@@ -483,6 +458,7 @@ async fn restart_switch(
     closed: Instant,
     say: Say,
 ) -> Outcome {
+    let records_before = l.read_records();
     if let Err(e) = layout_ops::switch(l, version)
         .and_then(|()| layout_ops::settle_records(l, Some(was)).map(drop))
     {
@@ -511,8 +487,9 @@ async fn restart_switch(
                     return Outcome::NeedsAttention(say.switch_back_refused(&why, was, &error));
                 }
             }
+            // A failed candidate must not displace the rollback target from before the attempt.
             let back = layout_ops::switch(l, was)
-                .and_then(|()| layout_ops::settle_records(l, Some(version)).map(drop));
+                .and_then(|()| records_before.iter().try_for_each(|r| l.write_record(r)));
             if let Err(e) = back {
                 return Outcome::NeedsAttention(say.switch_back_failed(&why, was, &e));
             }
@@ -743,8 +720,8 @@ fn store_refusal(language: Language, r: &Refusal<'_>) -> String {
     }
 }
 
-/// `cataly install --preflight <binary>`: whether that binary can read the store; changes nothing.
-/// `install.sh` runs it through the installed version before it replaces anything.
+/// `cataly install --preflight <binary>`: whether the supplied trusted binary can read the store.
+/// `install.sh` authenticates it before asking the installed version; this check changes nothing.
 async fn preflight(candidate: &Path, paths: &Paths) -> Outcome {
     let report = match release::candidate_report(candidate).await {
         Ok(r) => r,
@@ -1149,6 +1126,15 @@ async fn rollback(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
         Ok(r) => r,
         Err(e) => return Outcome::Held(e),
     };
+    if report.version != previous.version || report.target != release::TARGET {
+        return Outcome::Held(say.nothing_changed(&format!(
+            "the rollback candidate reports {} for {}, expected {} for {}",
+            report.version,
+            report.target,
+            previous.version,
+            release::TARGET
+        )));
+    }
     if let Err(o) = omp_gate(&report.omp_minimum, false, say).await {
         return o;
     }
@@ -1799,8 +1785,15 @@ mod tests {
                 )
                 .unwrap();
                 std::fs::write(staging.join("cataly.ts"), "bridge").unwrap();
+                let verified = release::candidate_report(&staging.join("cataly")).await;
+                if text == "unreadable" {
+                    assert!(verified.is_err(), "a malformed report must never reach first_install");
+                    assert_eq!(layout.current_version(), None);
+                    continue;
+                }
                 let staged = Staged {
                     dir: staging,
+                    report: verified.unwrap(),
                     record: layout_ops::Record {
                         version: report.version.clone(),
                         commit: report.commit.clone(),

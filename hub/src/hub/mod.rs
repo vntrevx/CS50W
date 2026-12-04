@@ -19,6 +19,10 @@ mod tool;
 mod updater;
 #[cfg(feature = "voice")]
 pub(crate) mod voice;
+mod web_approvals;
+mod web_forms;
+mod web_lane_open;
+mod web_lanes;
 mod web_models;
 mod web_ops;
 
@@ -513,6 +517,8 @@ async fn serve(
     if crate::sys::fault::named("people_late") {
         jobs.ctx().ops.asked().await;
     }
+    let (form_sender, form_schedule) = mpsc::channel(web_forms::TIMER_CAPACITY);
+    let form_timers = crate::host::headless::FormTimers::new(config_rx.clone(), form_sender);
     let (lead, lanes, agent_start, relays) = sessions(
         paths,
         &jobs,
@@ -523,6 +529,7 @@ async fn serve(
         &shutdown_rx,
         &links,
         &workers,
+        &form_timers,
     );
     let hub = Arc::new(Hub {
         paths: paths.clone(),
@@ -547,6 +554,7 @@ async fn serve(
         voice: relays.voice,
         ending: owner::Ending::default(),
     });
+    let form_defaults = tokio::spawn(web_forms::run(Arc::downgrade(&hub), form_schedule, shutdown_rx.clone()));
     {
         // A worker's bridge channels reach the bridge, scoped to that worker's lanes (design 2.5).
         let weak = Arc::downgrade(&hub);
@@ -582,6 +590,9 @@ async fn serve(
     notifier.stopping();
     log::info("hub stopping", &[("status", &code)]);
     let _ = shutdown_tx.send(true);
+    if let Err(error) = form_defaults.await {
+        log::warn("recommended form timer task ended unexpectedly", &[("error", &error)]);
+    }
     // The lead closes cleanly so the next start resumes the same session (check 12). Beside it,
     // each relay's part try under way ends with its outcome stored.
     tokio::join!(lead.shutdown(), tries_ended(&hub));
@@ -650,6 +661,7 @@ fn sessions(
     shutdown: &watch::Receiver<bool>,
     links: &Arc<crate::host::bridge::Links>,
     workers: &Arc<crate::worker::link::Workers>,
+    form_timers: &crate::host::headless::FormTimers,
 ) -> Sessions {
     let agent_start = Latency::default();
     let events = hub_events(jobs);
@@ -661,7 +673,7 @@ fn sessions(
         events: Arc::clone(&events),
         store: store.clone(),
         state_dir: paths.state_dir.clone(),
-        make: runtime(paths, &agent_start, links),
+        make: runtime(paths, &agent_start, links, form_timers),
     });
     {
         let (lead, stop) = (Arc::clone(&lead), shutdown.clone());
@@ -678,6 +690,7 @@ fn sessions(
         &events,
         links,
         &lead,
+        form_timers,
     );
     {
         let (lanes, stop) = (Arc::clone(&lanes), shutdown.clone());
@@ -780,6 +793,7 @@ fn runtime(
     paths: &Paths,
     agent_start: &Latency,
     links: &Arc<crate::host::bridge::Links>,
+    form_timers: &crate::host::headless::FormTimers,
 ) -> crate::host::lead::Factory<Hosted> {
     let (state, socket, logs, spill) = (
         paths.state_dir.clone(),
@@ -789,6 +803,7 @@ fn runtime(
     );
     let agent_start = agent_start.clone();
     let links = Arc::clone(links);
+    let form_timers = form_timers.clone();
     Box::new(move |config: &Config, exe: &Path, kind: RuntimeKind| {
         if kind == RuntimeKind::Tern {
             return Hosted::Tern(crate::host::tern::Tern {
@@ -813,6 +828,7 @@ fn runtime(
             spend_phrases: config.sessions.spend_phrases.clone(),
             agent_start: agent_start.clone(),
             links: Arc::clone(&links),
+            form_timers: Some(form_timers.clone()),
         })
     })
 }
@@ -858,6 +874,7 @@ fn lanes(
     events: &Events,
     links: &Arc<crate::host::bridge::Links>,
     lead: &Arc<Lead<Hosted>>,
+    form_timers: &crate::host::headless::FormTimers,
 ) -> Arc<crate::lanes::Lanes<Hosted>> {
     let (lead, nudged) = (Arc::clone(lead), Arc::clone(lead));
     crate::lanes::Lanes::new(crate::lanes::Env {
@@ -866,7 +883,7 @@ fn lanes(
         store: store.clone(),
         state_dir: paths.state_dir.clone(),
         events: Arc::clone(events),
-        make: runtime(paths, agent_start, links),
+        make: runtime(paths, agent_start, links, form_timers),
         bridge_link: Arc::new(crate::omp::extension::check),
         lead_live: Arc::new(move || lead.snapshot().is_some()),
         lead_nudge: Arc::new(move || nudged.nudge()),

@@ -4,7 +4,7 @@
 //! element outside the allowlist, event-handler or style attributes, hidden-by-attribute or read-only
 //! fields, duplicate attributes or IDs, unknown entities, malformed nesting, secret-looking fields.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const HTML_MAX: usize = 16 * 1024;
 const ELEMENTS_MAX: usize = 256;
@@ -107,6 +107,13 @@ impl Limits {
         })
     }
 
+    /// Browsers cannot collect data against a contradictory or unreachable required bound.
+    pub(crate) fn coherent(&self, byte_limit: usize) -> bool {
+        let bound = |b: &Option<String>| b.as_deref().and_then(|v| v.parse::<f64>().ok());
+        !matches!((bound(&self.min), bound(&self.max)), (Some(min), Some(max)) if min > max)
+            && self.min_len.is_none_or(|min| min <= byte_limit && self.max_len.is_none_or(|max| min <= max))
+    }
+
     /// Checks one answer; the caller words the misfit in the owner's language.
     pub(crate) fn check(&self, value: &str) -> Result<(), Misfit> {
         let count = value.chars().count();
@@ -174,6 +181,21 @@ impl Tag {
     }
     fn has(&self, key: &str) -> bool {
         self.attrs.iter().any(|(k, _)| k == key)
+    }
+
+    fn allowed_attributes(&self) -> bool {
+        if self.close {
+            return self.attrs.is_empty();
+        }
+        let allowed: &[&str] = match self.name.as_str() {
+            "label" => &["for"],
+            "input" => &["name", "type", "value", "required", "checked", "min", "max", "minlength", "maxlength", "autocomplete"],
+            "select" => &["name", "multiple", "required"],
+            "option" => &["value", "selected", "disabled"],
+            "textarea" => &["name", "required", "minlength", "maxlength", "autocomplete"],
+            _ => &[],
+        };
+        self.attrs.iter().all(|(key, _)| key == "id" || allowed.contains(&key.as_str()))
     }
 }
 
@@ -295,6 +317,8 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+type Control = (usize, Option<usize>);
+
 /// The reader's state while it walks the HTML.
 #[derive(Default)]
 struct Reader {
@@ -305,21 +329,26 @@ struct Reader {
     fields: Vec<Field>,
     /// Text collected for the open label, legend, option or textarea.
     label: Option<String>,
+    label_target: Option<String>,
+    linked: Vec<(String, String)>,
+    controls: HashMap<String, Control>,
+    labelled: HashSet<Control>,
+    grouped: HashSet<String>,
     legend: Option<String>,
     /// The open option's value, selected/disabled flags and text.
     option: Option<(Option<String>, bool, bool, String)>,
-    textarea: Option<(String, String, bool, Limits)>,
+    textarea: Option<(String, String, bool, Limits, Option<String>)>,
     /// The open select's field name.
     select: Option<String>,
     /// Fields (and choice) inside the open label, waiting for its text.
-    pending: Vec<(usize, Option<usize>)>,
+    pending: Option<Control>,
 }
 
 impl Reader {
     fn text(&mut self, words: &str) {
         if let Some((_, _, _, w)) = self.option.as_mut() {
             w.push_str(words);
-        } else if let Some((_, w, _, _)) = self.textarea.as_mut() {
+        } else if let Some((_, w, _, _, _)) = self.textarea.as_mut() {
             w.push_str(words);
         } else if let Some(l) = self.legend.as_mut() {
             l.push_str(words);
@@ -338,13 +367,11 @@ impl Reader {
         match name {
             "label" => {
                 let words = self.label.take().unwrap_or_default().trim().to_string();
-                for (f, c) in self.pending.drain(..) {
-                    if let Some(field) = self.fields.get_mut(f) {
-                        match c.and_then(|c| field.choices.get_mut(c)) {
-                            Some(choice) => choice.label.clone_from(&words),
-                            None => field.label.clone_from(&words),
-                        }
-                    }
+                match (self.label_target.take(), self.pending.take()) {
+                    (Some(id), None) => self.linked.push((id, words)),
+                    (None, Some(control)) => self.assign_label(control, &words)?,
+                    (None, None) => self.text(&words),
+                    (Some(_), Some(_)) => return Err("ambiguous label target".into()),
                 }
             }
             "legend" => {
@@ -374,7 +401,7 @@ impl Reader {
             }
             "select" => self.select = None,
             "textarea" => {
-                let (name, words, required, limits) =
+                let (name, words, required, limits, id) =
                     self.textarea.take().ok_or("malformed nesting")?;
                 self.fields.push(Field {
                     label: String::new(),
@@ -385,6 +412,7 @@ impl Reader {
                     required,
                     limits,
                 });
+                self.control(id.as_deref(), (self.fields.len() - 1, None))?;
             }
             _ => {}
         }
@@ -401,8 +429,13 @@ impl Reader {
         {
             return Err("a duplicate ID".into());
         }
-        if t.has("hidden") || t.has("readonly") || t.has("disabled") && t.name != "option" {
-            return Err("hidden, read-only or disabled elements are not allowed".into());
+        if self.select.is_some() && t.name != "option"
+            || self.option.is_some() || self.textarea.is_some()
+            || self.label.is_some() && t.name == "label"
+            || self.legend.is_some() && matches!(t.name.as_str(), "legend" | "input" | "select" | "textarea" | "label")
+            || t.name == "form" && !self.stack.is_empty()
+        {
+            return Err("unsupported form nesting".into());
         }
         if !VOID.contains(&t.name.as_str()) {
             self.stack.push(t.name.clone());
@@ -411,7 +444,10 @@ impl Reader {
             }
         }
         match t.name.as_str() {
-            "label" => self.label = Some(String::new()),
+            "label" => {
+                self.label = Some(String::new());
+                self.label_target = t.attr("for").map(str::to_owned);
+            }
             "legend" => self.legend = Some(String::new()),
             "br" | "p" | "div" | "li" => self.text.push('\n'),
             "input" => self.input(t)?,
@@ -432,9 +468,7 @@ impl Reader {
                     required: t.has("required"),
                     limits: Limits::default(),
                 });
-                if self.label.is_some() {
-                    self.pending.push((self.fields.len() - 1, None));
-                }
+                self.control(t.attr("id"), (self.fields.len() - 1, None))?;
                 self.select = Some(name);
             }
             "option" => {
@@ -448,10 +482,33 @@ impl Reader {
                 let name = field_name(t)?;
                 self.new_field(&name)?;
                 let limits = Limits::of(t, false, true)?;
-                self.textarea = Some((name, String::new(), t.has("required"), limits));
+                self.textarea = Some((name, String::new(), t.has("required"), limits, t.attr("id").map(str::to_owned)));
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn control(&mut self, id: Option<&str>, control: Control) -> Result<(), String> {
+        if let Some(id) = id {
+            self.controls.insert(id.to_owned(), control);
+        }
+        if self.label.is_some() && self.pending.replace(control).is_some() {
+            return Err("a label contains more than one control".into());
+        }
+        Ok(())
+    }
+
+    fn assign_label(&mut self, control: Control, text: &str) -> Result<(), String> {
+        if text.is_empty() || !self.labelled.insert(control) {
+            return Err("missing or ambiguous label text".into());
+        }
+        let field = self.fields.get_mut(control.0).ok_or("unknown label field")?;
+        let label = match control.1 {
+            Some(index) => &mut field.choices.get_mut(index).ok_or("unknown label choice")?.label,
+            None => &mut field.label,
+        };
+        *label = text.to_owned();
         Ok(())
     }
 
@@ -470,6 +527,15 @@ impl Reader {
         let name = field_name(t)?;
         let value = t.attr("value").unwrap_or_default().to_string();
         let required = t.has("required");
+        let group = matches!(kind.as_str(), "radio" | "checkbox");
+        if t.has("checked") && !group
+            || kind != "number" && (t.has("min") || t.has("max"))
+            || group && (t.has("minlength") || t.has("maxlength"))
+            // Multiple required checkboxes would need per-choice constraints, not group required.
+            || kind == "checkbox" && required
+        {
+            return Err("attributes are not supported on this input type".into());
+        }
         match kind.as_str() {
             "radio" | "checkbox" => {
                 let field_kind = if kind == "radio" {
@@ -478,8 +544,12 @@ impl Reader {
                     FieldKind::Many
                 };
                 let at = if let Some(i) = self.fields.iter().position(|f| f.name == name) {
+                    if !self.grouped.contains(&name) {
+                        return Err("a field name used twice".into());
+                    }
                     i
                 } else {
+                    self.grouped.insert(name.clone());
                     self.fields.push(Field {
                         name,
                         label: legend_text(&self.text),
@@ -495,6 +565,7 @@ impl Reader {
                 if field.kind != field_kind {
                     return Err("a field name used twice".into());
                 }
+                field.required |= required;
                 if field.choices.iter().any(|c| c.value == value) {
                     return Err("option values are not unique".into());
                 }
@@ -504,9 +575,7 @@ impl Reader {
                     selected: t.has("checked"),
                 });
                 let choice = field.choices.len() - 1;
-                if self.label.is_some() {
-                    self.pending.push((at, Some(choice)));
-                }
+                self.control(t.attr("id"), (at, Some(choice)))?;
             }
             "text" | "number" | "hidden" => {
                 self.new_field(&name)?;
@@ -523,9 +592,7 @@ impl Reader {
                     required,
                     limits: Limits::of(t, kind == "number", false)?,
                 });
-                if self.label.is_some() {
-                    self.pending.push((self.fields.len() - 1, None));
-                }
+                self.control(t.attr("id"), (self.fields.len() - 1, None))?;
             }
             other => return Err(format!("the input type {other} is not supported")),
         }
@@ -564,6 +631,9 @@ pub(crate) fn read(html: &str) -> Result<Form, String> {
             if !ALLOWED.contains(&t.name.as_str()) {
                 return Err(format!("the element <{}> is not allowed", t.name));
             }
+            if !t.allowed_attributes() {
+                return Err("an attribute is not allowed".into());
+            }
             if t.close {
                 r.close(&t.name)?;
             } else {
@@ -577,6 +647,10 @@ pub(crate) fn read(html: &str) -> Result<Form, String> {
     }
     if !r.stack.is_empty() {
         return Err("malformed nesting".into());
+    }
+    for (id, words) in std::mem::take(&mut r.linked) {
+        let control = r.controls.get(&id).copied().ok_or("unknown label target")?;
+        r.assign_label(control, &words)?;
     }
     if r.fields.len() > FIELDS_MAX || r.fields.iter().any(|f| f.choices.len() > OPTIONS_MAX) {
         return Err("too many fields or options".into());

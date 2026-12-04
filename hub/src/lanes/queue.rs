@@ -2,16 +2,18 @@
 //! answers (docs/design/workers.md 2.6). Legacy predecessor launches remain cancellable but never
 //! run with their removed dependency checks silently bypassed.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::docs::{self, QUEUED};
 use super::record::{self, OpenInput};
-use super::{Lanes, s};
+use super::web_view::Target;
+use super::{Lanes, Opening, s};
 use crate::host::Runtime;
 use crate::jobs::event::{Emit, EventKind, Severity};
+use crate::store::coord::{CoordDone, CoordWrite};
 use crate::params as p;
 use crate::sys::now_ms;
 
@@ -39,18 +41,30 @@ pub(crate) struct Queued {
     /// Reauthenticated at start; old readers ignore this and still parse the ordinary input.
     #[serde(default)]
     pub(crate) owner_message: Option<String>,
+    /// Distinguishes a launch from a later reuse of its key, even in the same clock tick.
+    #[serde(default)]
+    pub(crate) launch: Option<String>,
 }
 
 impl Queued {
     /// The worker the launch waits for, when it names one.
-    fn worker(&self) -> Option<&str> {
+    pub(super) fn worker(&self) -> Option<&str> {
         p::WORKER.text(&self.input)
     }
-}
 
-impl Queued {
     pub(crate) fn reserves(&self) -> bool {
         self.state != STARTED
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.state == PENDING
+    }
+
+    pub(super) fn web_revision(&self, version: i64) -> String {
+        self.launch.as_ref().map_or_else(
+            || format!("queue:{}:{version}", self.created_ms),
+            |launch| format!("queue:{launch}:{version}"),
+        )
     }
 }
 
@@ -64,6 +78,7 @@ impl<R: Runtime> Lanes<R> {
         kickoff: Option<String>,
     ) -> Result<Value, String> {
         let key = &valid.key;
+        let _turn = self.turn(key).await?;
         if self.row(key).await?.is_some() {
             return Err(format!("the key {key} is already used by a lane"));
         }
@@ -103,6 +118,7 @@ impl<R: Runtime> Lanes<R> {
             note: None,
             kickoff,
             owner_message: valid.owner_word.as_ref().map(crate::hub::owner::Word::tag),
+            launch: Some(crate::host::random_hex(16)),
         };
         // A started entry of an earlier lane under this key is replaced.
         docs::put(&self.env.store, QUEUED, key, &q, None).await?;
@@ -150,7 +166,8 @@ impl<R: Runtime> Lanes<R> {
                     .stopping
                     .load(std::sync::atomic::Ordering::Acquire)
             {
-                let detail = match self.start_queued(&q.key).await {
+                let revision = q.web_revision(version);
+                let detail = match self.start_queued_as(&q.key, Some(&revision), None).await {
                     Ok(v) => format!(
                         "started on {}: {}",
                         q.worker().unwrap_or_default(),
@@ -201,9 +218,31 @@ impl<R: Runtime> Lanes<R> {
 
     /// Starts a queued launch for the lead or the owner after the re-checks (LANE req. 26).
     pub(super) async fn start_queued(self: &Arc<Self>, key: &str) -> Result<Value, String> {
+        self.start_queued_as(key, None, None).await
+    }
+
+    pub(super) async fn start_queued_as(
+        self: &Arc<Self>,
+        key: &str,
+        revision: Option<&str>,
+        owner: Option<&Target>,
+    ) -> Result<Value, String> {
+        let turn = self.turn(key).await?;
         let (mut q, version) = docs::get::<Queued>(&self.env.store, QUEUED, key)
             .await?
             .ok_or_else(|| format!("no queued launch {key}"))?;
+        if revision.is_some_and(|r| r != q.web_revision(version)) {
+            return Err(docs::MOVED.into());
+        }
+        if let Some(owner) = owner {
+            self.verify_web_target(owner, Target::queued(&q, version)).await?;
+            if q.owner_message.is_some() {
+                return Err("CLI approval is not delegated to browser controls".into());
+            }
+        }
+        if self.row(key).await?.is_some() {
+            return Err(format!("lane {key} exists; inspect its record"));
+        }
         if q.state != PENDING {
             return Err(format!(
                 "queued launch {key} is {}; it is never retried automatically",
@@ -221,8 +260,17 @@ impl<R: Runtime> Lanes<R> {
             valid.owner_word =
                 Some(crate::hub::owner::word(&self.env.store, &json!({"message": message})).await?);
         }
+        let _opening = {
+            let mut keys = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+            if keys.iter().any(|k| k == key) {
+                return Err(format!("busy: lane {key} is being opened"));
+            }
+            keys.push(key.to_string());
+            Opening { keys: &self.opening, key }
+        };
         q.state = STARTING.into();
         let version = docs::put(&self.env.store, QUEUED, key, &q, Some(version)).await?;
+        drop(turn);
         let digest = record::digest(&open);
         let outcome = self
             .open_one(valid, None, digest, None, q.kickoff.clone())
@@ -250,13 +298,31 @@ impl<R: Runtime> Lanes<R> {
 
     /// Cancels a queued launch; refused once a lane record exists (LANE req. 27).
     pub(super) async fn cancel_queued(&self, key: &str) -> Result<String, String> {
+        self.cancel_queued_as(key, None).await
+    }
+
+    pub(super) async fn cancel_queued_as(&self, key: &str, owner: Option<&Target>) -> Result<String, String> {
+        let _turn = self.turn(key).await?;
         if self.row(key).await?.is_some() {
             return Err(format!("lane {key} exists; close it instead"));
         }
-        docs::get::<Queued>(&self.env.store, QUEUED, key)
+        let (q, version) = docs::get::<Queued>(&self.env.store, QUEUED, key)
             .await?
             .ok_or_else(|| format!("no queued launch {key}"))?;
-        docs::delete(&self.env.store, QUEUED, key).await?;
+        if let Some(owner) = owner {
+            self.verify_web_target(owner, Target::queued(&q, version)).await?;
+        }
+        if !q.reserves() || self.opening.lock().unwrap_or_else(PoisonError::into_inner)
+            .iter().any(|k| k == key)
+        {
+            return Err("a start already owns this launch; inspect its record".into());
+        }
+        match self.env.store.coord(CoordWrite::CancelQueued { id: key.into(), expect: version })
+            .await.map_err(|e| e.to_string())? {
+            CoordDone::Done => {}
+            CoordDone::Moved => return Err(docs::MOVED.into()),
+            CoordDone::Saved(_) => return Err("unexpected store answer".into()),
+        }
         Ok(format!("queued launch {key} cancelled"))
     }
 

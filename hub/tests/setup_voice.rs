@@ -1,6 +1,6 @@
 //! The voice step of `cataly setup`, offline: `--voice on` needs an owner-only key file, then fills
-//! every `[voice]` key with the starting models, prices and caps and names no Discord channel;
-//! the cap flags need voice on; `--voice off` keeps the other keys.
+//! every `[voice]` key with the starting models, prices and caps. The cap flags need voice on;
+//! `--voice off` keeps the other keys.
 
 #![cfg(feature = "voice")]
 #![allow(

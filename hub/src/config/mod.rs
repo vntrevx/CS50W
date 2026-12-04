@@ -166,7 +166,9 @@ pub(crate) struct WebSettings {
     pub(crate) home: bool,
     /// Owner approval of OMP permission requests from the web inbox (off by default, A18).
     pub(crate) remote_approvals: bool,
-    /// A question with one recommended choice takes it after this long (A17, default 3 minutes).
+    /// Let a newly opened, allowlisted OMP question take its explicit recommendation (default off).
+    pub(crate) form_auto_answer: bool,
+    /// Delay before an eligible opted-in question takes its recommended choice.
     pub(crate) form_default_after: Duration,
     /// The owner counts as back when his message comes this long after his previous one (OJ req. 50).
     pub(crate) away: Duration,
@@ -177,6 +179,7 @@ impl Default for WebSettings {
         Self {
             home: true,
             remote_approvals: false,
+            form_auto_answer: false,
             form_default_after: Duration::from_mins(3),
             away: Duration::from_hours(3),
         }
@@ -895,6 +898,9 @@ fn web(
     let home = w.bool(errors, "home");
     if let Some(on) = w.bool(errors, "remote_approvals") {
         out.remote_approvals = on;
+    }
+    if let Some(on) = w.bool(errors, "form_auto_answer") {
+        out.form_auto_answer = on;
     }
     if let Some(after) = w.duration(
         errors,

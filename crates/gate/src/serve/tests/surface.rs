@@ -36,6 +36,17 @@ async fn methods_outside_the_surface_are_refused_before_the_hub() -> TestResult 
         (4, "web.peer", json!({"pids": [1]}), proto::web::NOT_ALLOWED),
         (5, "lane", json!({"op": "open", "brief": "x"}), proto::web::NOT_ALLOWED),
         (6, "lead.send", json!({"text": "hi", "owner": true}), proto::web::BAD_REQUEST),
+        (7, "lead.answer", json!({"dialog":"d","answer":{"value":"Approve Once"}}), proto::web::NOT_ALLOWED),
+        (8, "lane", json!({"op":"answer","key":"w-1","dialog":"d","answer":{"value":"Deny"}}), proto::web::NOT_ALLOWED),
+        (9, "web.dialogs", json!({}), proto::web::NOT_ALLOWED),
+        (10, "web.approval.decide", json!({"ticket":"ab".repeat(16),"decision":"always"}), proto::web::BAD_REQUEST),
+        (12, "lead.status", json!({}), proto::web::NOT_ALLOWED),
+        (13, "limits", json!({"refresh": true}), proto::web::NOT_ALLOWED),
+        (14, "lead.start", json!({"fresh": true}), proto::web::NOT_ALLOWED),
+        (15, "lead.interrupt", json!({}), proto::web::NOT_ALLOWED),
+        (16, "job.run", json!({"name": "backup", "request_id": "r"}), proto::web::NOT_ALLOWED),
+        (17, "job.enable", json!({"name": "backup", "ack": true}), proto::web::NOT_ALLOWED),
+        (18, "web.job.enable", json!({"name": "backup", "ack": true}), proto::web::BAD_REQUEST),
     ] {
         let response = request(&mut ws, id, method, params).await?;
         assert!(
@@ -52,8 +63,8 @@ async fn methods_outside_the_surface_are_refused_before_the_hub() -> TestResult 
 
     // An admitted call still goes through on the same socket.
     fake_hub(hub);
-    let response = request(&mut ws, 7, "lead.inbox", json!({})).await?;
-    assert_eq!(response.reply, Reply::Item("lead.inbox".into()));
+    let response = request(&mut ws, 11, "web.limits", json!({})).await?;
+    assert_eq!(response.reply, Reply::Item("web.limits".into()));
     Ok(())
 }
 

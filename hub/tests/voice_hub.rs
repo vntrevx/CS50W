@@ -3,10 +3,10 @@
 //! provider is reached; every URL is loopback.
 //!
 //! Covered: settings name the missing field; reading status or opening the view starts nothing
-//! paid; only `voice.join` opens a session; microphone audio reaches the provider and its audio
-//! comes back in `voice.audio`; leaving or going silent closes the session; a provider failure
-//! holds voice across a hub restart until `voice.restart`, refusing joins meanwhile; caps refuse a
-//! session and leave a note.
+//! paid; only `web.voice.join` opens a browser session; microphone audio reaches the provider and
+//! its audio comes back in `voice.audio`; leaving or going silent closes the session; a provider
+//! failure holds voice across a hub restart until `voice.restart`, refusing joins meanwhile; caps
+//! refuse a session and leave a note.
 
 #![cfg(feature = "voice")]
 #![allow(
@@ -137,7 +137,11 @@ impl Call {
     }
 
     fn join(&mut self) -> Value {
-        let joined = self.web().ok("voice.join", &json!({}));
+        let offer = self.hub.until(WAIT, || {
+            let offer = self.status()["offer_id"].clone();
+            offer.is_string().then_some(offer)
+        });
+        let joined = self.web().ok("web.voice.join", &json!({"offer_id": offer}));
         self.call = Some(joined["call"].as_str().unwrap().to_string());
         self.seq = 0;
         joined
@@ -232,7 +236,9 @@ fn settings_name_the_field_and_valid_ones_wait_for_the_owner() {
             .contains("voice.speech_model"),
         "{off}"
     );
-    let refused = web.call("voice.join", &json!({})).unwrap_err();
+    let refused = web
+        .call("web.voice.join", &json!({"offer_id": "ab".repeat(16)}))
+        .unwrap_err();
     assert!(
         refused["message"]
             .as_str()
@@ -331,10 +337,12 @@ fn join_talk_leave(t: &str) {
     let id = call.call.clone().unwrap();
     let left = call.web().ok("voice.leave", &json!({"call": id}));
     assert_eq!(left["left"], true);
+    call.call = None;
     assert!(
         call.until(WAIT, |c| !c.events("session.close").is_empty()),
         "leaving closes the session"
     );
+    call.call = Some(id);
     let ended = call.exchange(5, false).unwrap_err();
     assert!(
         ended["message"]
@@ -423,7 +431,11 @@ fn failure_holds(t: &str) {
                 .iter()
                 .any(|p| p.contains("no model summary: the session failed"))
     }));
-    let refused = call.web().call("voice.join", &json!({})).unwrap_err();
+    assert!(s["offer_id"].is_null());
+    let refused = call
+        .web()
+        .call("web.voice.join", &json!({"offer_id": "ab".repeat(16)}))
+        .unwrap_err();
     assert!(
         refused["message"].as_str().unwrap().contains("held"),
         "{refused}"
@@ -439,12 +451,14 @@ fn failure_holds(t: &str) {
     });
     assert!(s["held"].as_str().unwrap().contains("server_error"), "{s}");
     assert!(
-        call.web().call("voice.join", &json!({})).is_err(),
+        call.web()
+            .call("web.voice.join", &json!({"offer_id": "ab".repeat(16)}))
+            .is_err(),
         "held after restart"
     );
-    let lifted = call.web().ok("voice.restart", &json!({}));
-    assert!(lifted["lifted"].as_str().unwrap().contains("server_error"));
-    std::thread::sleep(Duration::from_secs(1));
+    let lifted = call.hub.cli(&["voice", "restart"]);
+    assert!(lifted.status.success());
+    assert!(String::from_utf8_lossy(&lifted.stdout).contains("server_error"));
     assert_eq!(call.sessions(), 1, "restart alone starts nothing paid");
     call.join();
     assert!(
@@ -459,6 +473,7 @@ both!(failure_holds_until_restart, failure_holds);
 #[test]
 fn a_reached_cap_refuses_the_session_with_a_note() {
     let mut call = Call::start("websocket", Script::default(), "spending_cap_usd = 0.5\n");
+    let offer = call.status()["offer_id"].clone();
     let db = call.hub.state().join("cataly.db");
     let conn = rusqlite::Connection::open(&db).unwrap();
     let day = jiff::Zoned::now()
@@ -472,7 +487,16 @@ fn a_reached_cap_refuses_the_session_with_a_note() {
     )
     .unwrap();
     drop(conn);
-    call.join();
+    let refused = call
+        .web()
+        .call("web.voice.join", &json!({"offer_id": offer}))
+        .unwrap_err();
+    assert!(refused["message"].as_str().unwrap().contains("spending cap"));
+    assert!(call.status()["offer_id"].is_null());
+    assert_eq!(call.status()["browser"], false, "capped web join must not attach");
+    // Keep the native operations' behavior: cap refusal at provider admission produces a note.
+    let native = call.web().ok("voice.join", &json!({}));
+    call.call = Some(native["call"].as_str().unwrap().to_string());
     call.say(1000, true);
     assert!(call.until(WAIT, |c| {
         c.notes().iter().any(|n| n.contains("spending cap"))
@@ -480,5 +504,168 @@ fn a_reached_cap_refuses_the_session_with_a_note() {
     assert_eq!(call.sessions(), 0, "no session over the cap");
     let s = call.status();
     assert_eq!(s["today"]["spend_usd"], 1.0, "{s}");
+    assert_eq!(s["capped"], "spending cap", "{s}");
+    call.hub.stop();
+}
+
+#[test]
+fn web_hangup_during_transport_open_releases_the_attachment_without_a_hold() {
+    let mut call = Call::start(
+        "webrtc",
+        Script {
+            start_delay_ms: 20_000,
+            ..Script::default()
+        },
+        "",
+    );
+    let joined = call.join();
+    call.hub.until(WAIT, || (call.sessions() == 1).then_some(()));
+    let left = call.web().ok("voice.leave", &json!({"call": joined["call"]}));
+    assert_eq!(left["left"], true);
+    let ready = call.hub.until(Duration::from_secs(3), || {
+        let status = call.status();
+        (status["offer_id"].is_string() && status["browser"] == false).then_some(status)
+    });
+    assert!(ready["held"].is_null());
+    assert_eq!(call.sessions(), 1, "hangup cannot open another session");
+    call.hub.stop();
+}
+
+#[test]
+fn concurrent_web_starts_cannot_replace_the_winner_without_current_consent() {
+    let mut call = Call::start("websocket", Script::default(), "");
+    let reviewed = json!({"offer_id": call.status()["offer_id"]});
+    let web = call.web();
+    let (one, two) = std::thread::scope(|s| {
+        let one = s.spawn(|| web.call("web.voice.join", &reviewed));
+        let two = s.spawn(|| web.call("web.voice.join", &reviewed));
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    let joined = match (one, two) {
+        (Ok(joined), Err(_)) | (Err(_), Ok(joined)) => joined,
+        other => panic!("exactly one start should attach: {other:?}"),
+    };
+    let old_audio = &joined["call"];
+    let live = call.status();
+    let replacement = &live["active_call"];
+    assert_ne!(old_audio, replacement, "status must not disclose the audio bearer");
+    let web = call.web();
+    assert_eq!(
+        web.ok("voice.leave", &json!({"call": replacement}))["left"],
+        false
+    );
+    assert!(
+        web.call("web.voice.join", &json!({"offer_id": live["offer_id"]}))
+            .is_err(),
+        "even a fresh offer requires explicit replacement consent"
+    );
+    assert!(
+        web.call(
+            "web.voice.join",
+            &json!({"offer_id": live["offer_id"], "replace": old_audio}),
+        )
+        .is_err(),
+        "replacement must identify the current attachment by its replacement token"
+    );
+    let confirmed = json!({"offer_id": live["offer_id"], "replace": replacement});
+    let current = web.ok("web.voice.join", &confirmed);
+    assert!(web.call("web.voice.join", &confirmed).is_err());
+    assert!(
+        web.call("voice.audio", &json!({"call": old_audio, "seq": 0, "pcm": ""}))
+            .is_err(),
+        "replacement ends the old bearer"
+    );
+    let exchange = web.ok(
+        "voice.audio",
+        &json!({"call": current["call"], "seq": 0, "pcm": ""}),
+    );
+    assert_eq!(exchange["pcm"], "");
+    call.hub.until(WAIT, || (call.sessions() == 1).then_some(()));
+    call.hub.stop();
+}
+
+#[test]
+fn web_offer_requires_current_model_caps_and_positive_bounded_cost() {
+    let mut call = Call::start("websocket", Script::default(), "");
+    let review = call.status();
+    assert_eq!(review["caps"]["estimated_daily_usd"], 4.5);
+    let key = call.hub.root.join("voice-key");
+    let original = voice_config(&call.server.base, "websocket", &key.display().to_string(), "");
+    let model_changed = original.replace("gpt-live-1", "gpt-live-new");
+    let updated = format!("{model_changed}daily_minutes = 7\n");
+    let mut previous = review["offer_id"].clone();
+    for (settings, daily_minutes) in [(&model_changed, 30), (&updated, 7)] {
+        call.hub.write_config(&config(&call.hub, settings));
+        assert!(call.hub.cli(&["config", "reload"]).status.success());
+        let live = call.hub.until(WAIT, || {
+            let status = call.status();
+            (status["speech_model"] == "gpt-live-new"
+                && status["caps"]["daily_minutes"] == daily_minutes
+                && status["offer_id"].is_string())
+            .then_some(status)
+        });
+        let refused = call
+            .web()
+            .call("web.voice.join", &json!({"offer_id": previous}))
+            .unwrap_err();
+        assert!(refused["message"].as_str().unwrap().contains("offer"));
+        assert_eq!(call.status()["browser"], false);
+        assert_eq!(call.sessions(), 0);
+        previous = live["offer_id"].clone();
+    }
+
+    for cost in [
+        "",
+        "speech_price_per_minute = 0\n",
+        "speech_price_per_minute = 1e308\n",
+    ] {
+        let unpriced = updated.replace("speech_price_per_minute = 0.05\n", cost);
+        call.hub.write_config(&config(&call.hub, &unpriced));
+        assert!(call.hub.cli(&["config", "reload"]).status.success());
+        let refused = call
+            .web()
+            .call("web.voice.join", &json!({"offer_id": previous}))
+            .unwrap_err();
+        assert!(refused["message"].as_str().unwrap().contains("positive speech price"));
+        assert!(call.status()["offer_id"].is_null());
+        assert_eq!(call.status()["browser"], false);
+    }
+    assert_eq!(call.sessions(), 0);
+    call.hub.stop();
+}
+
+#[test]
+fn retained_voice_notes_display_bounded_safe_text_without_rewriting_history() {
+    let mut call = Call::start("websocket", Script::default(), "");
+    let db = call.hub.state().join("cataly.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let key = format!("sk-{}", "secret".repeat(6));
+    let url = "https://owner:password@localhost?session=secret";
+    let note = format!("Safe summary {key} {url}\n{}", "가".repeat(2500));
+    let doc = json!({"text": note}).to_string();
+    conn.execute(
+        "INSERT INTO coord (kind, id, version, at_ms, doc) VALUES ('voice_note', '0001', 1, 10, ?1)",
+        [&doc],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO coord (kind, id, version, at_ms, doc) VALUES ('voice_note', '0002', 1, 20, ?1)",
+        [json!({"text": "{placeholder}"}).to_string()],
+    )
+    .unwrap();
+
+    let notes = call.notes();
+    assert!(notes[0].starts_with("Safe summary [masked] [masked]\n"));
+    assert_eq!(notes[0].chars().count(), 2000);
+    assert!(!notes[0].contains(&key) && !notes[0].contains(url));
+    assert!(!notes[1].contains("{placeholder}"));
+    let stored: String = conn
+        .query_row(
+            "SELECT doc FROM coord WHERE kind = 'voice_note' AND id = '0001'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, doc);
     call.hub.stop();
 }

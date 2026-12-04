@@ -167,6 +167,7 @@ async fn hosted_forwards_cancellation_for_lead_and_lane_before_spawn() {
         spend_phrases: Vec::new(),
         agent_start: Latency::default(),
         links: Arc::new(crate::host::bridge::Links::default()),
+        form_timers: None,
     });
     for role in [Role::Lead, Role::Lane] {
         let (_keep, cancel) = watch::channel(true);

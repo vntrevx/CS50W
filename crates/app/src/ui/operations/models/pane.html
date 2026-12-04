@@ -1,0 +1,33 @@
+<label class="owner-form-custom">대상 세션
+  <select id="op-model-target" class="owner-form-input"></select>
+</label>
+<div class="approvals-controls">
+  <button id="op-model-reload" type="button" class="action secondary">모델 목록 새로고침</button>
+</div>
+<p id="op-model-status" class="approvals-status approvals-outcome" role="status" tabindex="-1"></p>
+<p id="op-model-current" class="approval-origin" hidden></p>
+<form id="op-model-form" class="approval-card" hidden>
+  <label class="owner-form-custom">모델 제안
+    <select id="op-model-suggestion" class="owner-form-input"></select>
+  </label>
+  <div id="op-model-manual-field">
+    <label class="owner-form-custom">정확한 모델과 effort
+      <input id="op-model-manual" class="owner-form-input" type="text" maxlength="256"
+             autocomplete="off" spellcheck="false" autocapitalize="none"
+             placeholder="provider/model:high" aria-describedby="op-model-hint">
+    </label>
+    <p id="op-model-hint" class="owner-form-hint">정확한 provider/model을 입력하세요. effort는 끝에 붙입니다 (예: :high, :auto). 생략하면 별도로 지정하지 않아요.</p>
+  </div>
+  <div class="approvals-controls">
+    <button id="op-model-review" class="action secondary" type="submit">변경 검토</button>
+  </div>
+</form>
+<section id="op-model-confirm" class="approval-card" aria-labelledby="op-model-confirm-title" hidden>
+  <h3 id="op-model-confirm-title" class="approval-title" tabindex="-1">이 세션의 모델을 변경할까요?</h3>
+  <p id="op-model-confirm-detail" class="approval-message"></p>
+  <p class="approval-origin">이 세션의 모델 설정만 바꿉니다. 채팅 메시지나 모델 실행 요청은 보내지 않아요.</p>
+  <div class="approvals-controls">
+    <button id="op-model-cancel" class="action secondary" type="button">취소</button>
+    <button id="op-model-apply" class="action" type="button">모델 변경 적용</button>
+  </div>
+</section>

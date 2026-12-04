@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Exercise the real bundle without loading any host config, OMP, or service manager.
+set -euo pipefail
+
+fail() {
+    echo "web bundle smoke: $*" >&2
+    exit 1
+}
+
+[[ $# == 1 ]] || fail "usage: bash scripts/ci-smoke-web-bundle BUNDLE_DIRECTORY"
+bundle=$(cd -- "$1" && pwd -P)
+[[ -x "$bundle/cataly-web" && -x "$bundle/cataly" && -s "$bundle/cataly.ts" ]] ||
+    fail "missing executable, CLI alias, or OMP extension in $bundle"
+
+# Even under macOS runners' long TMPDIR, keep the Unix socket path short enough that
+# the hub cannot fall back to its normal per-UID socket.
+umask 077
+scratch=$(mktemp -d /tmp/cataly-ci.XXXXXX)
+pid=
+cleanup() {
+    local status=$1
+    if [[ -n "$pid" ]]; then
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    fi
+    if [[ $status != 0 && -f "$scratch/hub.log" ]]; then
+        cat "$scratch/hub.log" >&2
+    fi
+    rm -rf -- "$scratch"
+}
+trap 'cleanup "$?"' EXIT
+trap 'exit 1' HUP INT TERM
+
+mkdir -p "$scratch"/{home,config/cataly,state,run,work}
+config=$scratch/config/cataly/config.toml
+printf '[omp]\npath = "%s/no-omp"\n[update]\ncheck = false\n' "$scratch" > "$config"
+clean_env=(PATH=/usr/bin:/bin "HOME=$scratch/home" "XDG_CONFIG_HOME=$scratch/config"
+    "XDG_STATE_HOME=$scratch/state" "XDG_RUNTIME_DIR=$scratch/run")
+
+cd "$scratch/work"
+env -i "${clean_env[@]}" "$bundle/cataly" config check --file "$config"
+env -i "${clean_env[@]}" "$bundle/cataly" extension > "$scratch/extension.ts"
+cmp "$bundle/cataly.ts" "$scratch/extension.ts"
+env -i "${clean_env[@]}" "$bundle/cataly-web" web --local --listen 127.0.0.1:0 --web-dir "$bundle/public" \
+    > "$scratch/hub.log" 2>&1 &
+pid=$!
+
+addr=
+for ((i = 0; i < 100; i++)); do
+    kill -0 "$pid" 2>/dev/null || fail "the bundled server exited before binding"
+    addr=$(sed -nE 's/^gate: listening on (127\.0\.0\.1:[1-9][0-9]*), hub .*/\1/p' "$scratch/hub.log")
+    [[ -z "$addr" ]] || break
+    sleep 0.1
+done
+[[ -n "$addr" && "$addr" != 127.0.0.1:7778 ]] || fail "no disposable loopback listener"
+
+env -i "${clean_env[@]}" "$bundle/cataly" status --json | jq -e --argjson pid "$pid" \
+    --arg socket "$scratch/run/cataly/hub.sock" --arg config "$config" \
+    '.pid == $pid and .socket == $socket and .config_file == $config and .config_error == null and .lead == null and ((has("workers") | not) or .workers == [])' \
+    > /dev/null
+
+fetch() {
+    local route=$1 output=$2 media=$3
+    curl -q --noproxy '*' --proto '=http' --fail --silent --show-error --max-time 5 \
+        --dump-header "$scratch/headers" --output "$output" "http://$addr$route"
+    grep -Eiq "^content-type: $media([;[:space:]]|$)" "$scratch/headers" ||
+        fail "unexpected Content-Type for $route (expected $media)"
+}
+fetch / "$scratch/index.html" text/html
+cmp "$bundle/public/index.html" "$scratch/index.html"
+# The WASM app binds to controls in the custom shell. Reject DX's generic empty app index.
+grep -Fq 'id="room-new"' "$scratch/index.html" || fail "the workspace shell is missing from index.html"
+js=$(grep -oE 'src="/[[:alnum:]_./-]+\.js"' "$scratch/index.html" | sed -E 's/^src="(.*)"$/\1/') ||
+    fail "index.html does not load the browser entrypoint"
+css=$(grep -oE 'href="/[[:alnum:]_./-]+\.css"' "$scratch/index.html" | sed -E 's/^href="(.*)"$/\1/') ||
+    fail "index.html does not load the workspace stylesheet"
+fetch "$css" "$scratch/workspace.css" text/css
+[[ -s "$scratch/workspace.css" ]] || fail "workspace stylesheet is empty"
+cmp "$bundle/public$css" "$scratch/workspace.css"
+fetch "$js" "$scratch/app.js" text/javascript
+cmp "$bundle/public$js" "$scratch/app.js"
+wasm=$(grep -oE '/[[:alnum:]_./-]+\.wasm' "$scratch/app.js" | sort -u) ||
+    fail "the generated entrypoint does not reference a WASM bundle"
+fetch "$wasm" "$scratch/app.wasm" application/wasm
+cmp "$bundle/public$wasm" "$scratch/app.wasm"
+magic=$(od -An -N 8 -t x1 "$scratch/app.wasm" | tr -d '[:space:]')
+[[ "$magic" == 0061736d01000000 ]] || fail "served asset is not WebAssembly version 1"
+
+kill -TERM "$pid"
+for ((i = 0; i < 50; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+        wait "$pid"
+        pid=
+        trap - EXIT
+        cleanup 0
+        echo "web bundle smoke passed ($addr)"
+        exit 0
+    fi
+    sleep 0.1
+done
+fail "the bundled server did not shut down"

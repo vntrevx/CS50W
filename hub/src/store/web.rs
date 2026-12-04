@@ -16,6 +16,10 @@ const POSTS_KEEP_MS: i64 = 90 * 24 * 3_600_000;
 const POSTS_KEEP_MIN: i64 = 10_000;
 /// The files of a post are kept this long.
 const FILES_KEEP_MS: i64 = 30 * 24 * 3_600_000;
+/// The owner's uploads share this quota; charge metadata/page overhead for tiny files too.
+const UPLOAD_QUOTA: i64 = 64 * 1024 * 1024;
+const UPLOAD_FILE_CHARGE: i64 = 4096;
+const QUOTE_CHARS: i64 = 2000;
 
 /// A post to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +44,20 @@ pub(crate) struct NewPost {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WebWrite {
     Post(Box<NewPost>),
+    /// An operations notice and its safe category commit in one transaction.
+    OpsPost {
+        post: Box<NewPost>,
+        category: &'static str,
+    },
+    /// Acknowledges one operations notice without touching the room's read cursor.
+    ReadAlert { room: String, id: i64 },
+    /// An authenticated browser send and its optional return notice commit together.
+    OwnerPost {
+        post: Box<NewPost>,
+        reply_id: Option<i64>,
+        away_ms: i64,
+        language: crate::config::Language,
+    },
     /// Creates a lane thread room started from `parent`; kept when it exists.
     Thread {
         room: String,
@@ -70,7 +88,9 @@ pub(crate) enum WebDone {
     Posted { id: i64, duplicate: bool },
     Unread(i64),
     Done,
+    AlertRead(bool),
     Refused(String),
+    InvalidReply,
 }
 
 /// One stored file, without its bytes.
@@ -97,6 +117,7 @@ pub(crate) struct PostRow {
     pub(crate) mark: Option<String>,
     pub(crate) created_ms: i64,
     pub(crate) read: bool,
+    pub(crate) request_id: Option<String>,
     pub(crate) files: Vec<FileRow>,
 }
 
@@ -120,6 +141,13 @@ pub(crate) struct FilePart {
     pub(crate) name: String,
     pub(crate) mime: String,
     pub(crate) size: i64,
+    pub(crate) data: Vec<u8>,
+}
+
+pub(crate) struct OwnerFile {
+    pub(crate) index: i64,
+    pub(crate) name: String,
+    pub(crate) mime: String,
     pub(crate) data: Vec<u8>,
 }
 
@@ -154,7 +182,12 @@ fn ensure_room(
     Ok(true)
 }
 
-fn post(tx: &Transaction<'_>, p: &NewPost, now: i64) -> rusqlite::Result<WebDone> {
+fn post(
+    tx: &Transaction<'_>,
+    p: &NewPost,
+    now: i64,
+    reply_id: Option<i64>,
+) -> rusqlite::Result<WebDone> {
     let found: Option<(i64, Option<String>)> = tx
         .query_row(
             "SELECT id, digest FROM web_posts WHERE seed = ?1",
@@ -172,6 +205,21 @@ fn post(tx: &Transaction<'_>, p: &NewPost, now: i64) -> rusqlite::Result<WebDone
             id,
             duplicate: true,
         });
+    }
+    if let Some(id) = reply_id {
+        let present = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM web_posts WHERE id = ?1 AND room = ?2)",
+            params![id, p.room],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !present {
+            return Ok(WebDone::InvalidReply);
+        }
+    }
+    if p.kind == "owner" && !p.files.is_empty() && !uploads_fit(tx, &p.files)? {
+        return Ok(WebDone::Refused(
+            "web upload storage is full; no message was sent".into(),
+        ));
     }
     let thread = p.room.starts_with(THREAD_PREFIX);
     if thread && !room_exists(tx, &p.room)? {
@@ -209,9 +257,59 @@ fn post(tx: &Transaction<'_>, p: &NewPost, now: i64) -> rusqlite::Result<WebDone
     })
 }
 
+fn uploads_fit(tx: &Transaction<'_>, files: &[(String, String, Vec<u8>)]) -> rusqlite::Result<bool> {
+    let used: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(length(f.bytes) + ?1), 0) FROM web_files AS f \
+         JOIN web_posts AS p ON p.id = f.post WHERE p.kind = 'owner'",
+        [UPLOAD_FILE_CHARGE],
+        |r| r.get(0),
+    )?;
+    let incoming = files.iter().fold(0_i64, |total, (_, _, bytes)| {
+        total
+            .saturating_add(i64::try_from(bytes.len()).unwrap_or(i64::MAX))
+            .saturating_add(UPLOAD_FILE_CHARGE)
+    });
+    Ok(incoming <= UPLOAD_QUOTA.saturating_sub(used))
+}
+
 pub(crate) fn write(tx: &Transaction<'_>, w: &WebWrite, now: i64) -> rusqlite::Result<WebDone> {
     match w {
-        WebWrite::Post(p) => post(tx, p, now),
+        WebWrite::Post(p) => post(tx, p, now, None),
+        WebWrite::OpsPost { post: row, category } => {
+            let done = post(tx, row, now, None)?;
+            if let WebDone::Posted { id, .. } = done {
+                super::alerts::categorize(tx, id, category)?;
+            }
+            Ok(done)
+        }
+        WebWrite::ReadAlert { room, id } => {
+            super::alerts::mark_read(tx, room, *id).map(WebDone::AlertRead)
+        }
+        WebWrite::OwnerPost {
+            post: owner,
+            reply_id,
+            away_ms,
+            language,
+        } => {
+            let result = post(tx, owner, now, *reply_id)?;
+            if let WebDone::Posted {
+                id,
+                duplicate: false,
+            } = result
+                && let Some(notice) =
+                    crate::relay::web::away::notice(tx, &owner.room, id, now, *away_ms, *language)?
+            {
+                match post(tx, &notice, now, None)? {
+                    WebDone::Posted { .. } => {}
+                    other => {
+                        return Err(rusqlite::Error::ToSqlConversionFailure(
+                            format!("return notice was not stored: {other:?}").into(),
+                        ));
+                    }
+                }
+            }
+            Ok(result)
+        }
         WebWrite::Thread {
             room,
             parent,
@@ -265,13 +363,14 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &WebWrite, now: i64) -> rusqlite::R
     }
 }
 
-/// Retention: posts beyond 90 days and the newest 10,000 go with their files; files go after 30 days.
-/// An owner post not marked done is pending work (not handed on yet, or its answer still owed):
-/// it stays, however old, so intake still finds it and its answer still has a post to reply to.
+/// Post/file TTL does not discard pending owner work or the source text of its explicit citation.
 pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     let old = "FROM web_posts WHERE created_ms < ?1 \
                AND id <= (SELECT COALESCE(MAX(id), 0) FROM web_posts) - ?2 \
-               AND NOT (kind = 'owner' AND (mark IS NULL OR mark <> 'done'))";
+               AND NOT (kind = 'owner' AND mark IS NOT 'done') \
+               AND ('web:' || room || '/' || id) NOT IN \
+                   (SELECT reply_to FROM web_posts WHERE kind = 'owner' \
+                    AND mark IS NOT 'done' AND reply_to IS NOT NULL)";
     tx.execute(
         &format!("DELETE FROM web_files WHERE post IN (SELECT id {old})"),
         params![now - POSTS_KEEP_MS, POSTS_KEEP_MIN],
@@ -281,7 +380,9 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
         params![now - POSTS_KEEP_MS, POSTS_KEEP_MIN],
     )?;
     tx.execute(
-        "DELETE FROM web_files WHERE created_ms < ?1",
+        "DELETE FROM web_files WHERE created_ms < ?1 AND NOT EXISTS \
+         (SELECT 1 FROM web_posts p WHERE p.id = web_files.post AND p.kind = 'owner' \
+          AND p.mark IS NOT 'done')",
         [now - FILES_KEEP_MS],
     )
     .map(drop)
@@ -290,7 +391,8 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
 const POST_COLUMNS: &str = "p.id, p.room, p.kind, p.lane, p.thread, p.reply_to, p.title, p.text, \
      CASE WHEN p.question IS NOT NULL THEN json_set(p.question, '$.state', \
        COALESCE((SELECT q.state FROM questions q WHERE q.id = json_extract(p.question, '$.id')), \
-       'withdrawn')) END, p.mark, p.created_ms, p.id <= COALESCE(r.read_upto, 0) OR p.kind = 'owner'";
+       'withdrawn')) END, p.mark, p.created_ms, p.id <= COALESCE(r.read_upto, 0) OR p.kind = 'owner', \
+     CASE WHEN p.kind = 'owner' AND substr(p.seed, 1, 5) = 'send:' THEN substr(p.seed, 6) END";
 
 fn post_of(r: &Row<'_>) -> rusqlite::Result<PostRow> {
     Ok(PostRow {
@@ -306,6 +408,7 @@ fn post_of(r: &Row<'_>) -> rusqlite::Result<PostRow> {
         mark: r.get(9)?,
         created_ms: r.get(10)?,
         read: r.get(11)?,
+        request_id: r.get(12)?,
         files: Vec::new(),
     })
 }
@@ -395,6 +498,59 @@ impl Reads {
         self.with_files(&mut rows)?;
         let [row] = rows;
         Ok(Some(row))
+    }
+
+    /// The exact room of an owner-authored post, without reading its body or attachments.
+    pub(crate) fn web_owner_post_room(&self, id: i64) -> rusqlite::Result<Option<String>> {
+        self.0.query_row(
+            "SELECT room FROM web_posts WHERE id = ?1 AND kind = 'owner'",
+            [id],
+            |row| row.get(0),
+        ).optional()
+    }
+
+    /// The source excerpt is data only. A room comparison is part of the primary-key lookup.
+    pub(crate) fn web_quote(&self, room: &str, id: i64) -> rusqlite::Result<Option<String>> {
+        self.0
+            .query_row(
+                "SELECT substr(text, 1, ?3), length(CAST(text AS BLOB)) FROM web_posts \
+                 WHERE id = ?1 AND room = ?2",
+                params![id, room, QUOTE_CHARS],
+                |r| {
+                    let mut text: String = r.get(0)?;
+                    if i64::try_from(text.len()).unwrap_or(i64::MAX) < r.get::<_, i64>(1)? {
+                        text.push_str("…");
+                    }
+                    Ok(text)
+                },
+            )
+            .optional()
+    }
+
+    /// Fetch bytes for only the queue item's own authenticated owner post, never its citation.
+    pub(crate) fn web_owner_files(&self, room: &str, id: i64) -> rusqlite::Result<Vec<OwnerFile>> {
+        let mut query = self.0.prepare_cached(
+            "SELECT f.idx, f.name, f.mime, f.bytes FROM web_files f \
+             JOIN web_posts p ON p.id = f.post \
+             WHERE f.post = ?1 AND p.room = ?2 AND p.kind = 'owner' ORDER BY f.idx",
+        )?;
+        query.query_map(params![id, room], |r| {
+            Ok(OwnerFile {
+                index: r.get(0)?,
+                name: r.get(1)?,
+                mime: r.get(2)?,
+                data: r.get(3)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub(crate) fn web_owner_file_posts(&self) -> rusqlite::Result<std::collections::HashSet<i64>> {
+        let mut query = self.0.prepare_cached(
+            "SELECT DISTINCT f.post FROM web_files f JOIN web_posts p ON p.id = f.post \
+             WHERE p.kind = 'owner'",
+        )?;
+        query.query_map([], |r| r.get(0))?.collect()
     }
 
     /// The owner's post made under `seed`, by ID.
@@ -631,6 +787,62 @@ mod file_tests {
             question: None,
             files: vec![(name.into(), "text/plain".into(), b"x".to_vec())],
         }))
+    }
+
+    #[test]
+    fn expiry_keeps_pending_upload_and_quote_then_reconciles_after_source_pruning() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("migrations/0016_web.sql")).unwrap();
+        let tx = db.transaction().unwrap();
+        let WebWrite::Post(source) = with_file("home", "source", "old.txt") else {
+            panic!("expected a source post");
+        };
+        let WebDone::Posted { id: source_id, .. } = post(&tx, &source, 0, None).unwrap() else {
+            panic!("source did not post");
+        };
+        let WebWrite::Post(mut owner) = with_file("home", "send:citing", "pending.txt") else {
+            panic!("expected an owner post");
+        };
+        owner.kind = "owner".into();
+        owner.reply_to = Some(format!("web:home/{source_id}"));
+        owner.digest = Some("payload-hash".into());
+        let now = POSTS_KEEP_MS + 2;
+        let sent_at = now - FILES_KEEP_MS - 1;
+        let WebDone::Posted { id: owner_id, .. } = post(&tx, &owner, sent_at, Some(source_id)).unwrap() else {
+            panic!("reply did not post");
+        };
+        tx.execute(
+            "INSERT INTO web_posts (id, room, kind, text, seed, created_ms) \
+             VALUES (?1, 'home', 'notice', 'new', 'new', ?2)",
+            params![source_id + POSTS_KEEP_MIN, now],
+        ).unwrap();
+        maintain(&tx, now).unwrap();
+
+        let has_source = || tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM web_posts WHERE id = ?1)",
+            [source_id],
+            |r| r.get::<_, bool>(0),
+        ).unwrap();
+        let has_pending_file = || tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM web_files WHERE post = ?1)",
+            [owner_id],
+            |r| r.get::<_, bool>(0),
+        ).unwrap();
+        assert!(has_source());
+        assert!(has_pending_file());
+
+        write(&tx, &WebWrite::Mark {
+            room: "home".into(),
+            id: owner_id,
+            mark: "done".into(),
+        }, now).unwrap();
+        maintain(&tx, now).unwrap();
+        assert!(!has_source());
+        assert!(!has_pending_file());
+        assert_eq!(
+            post(&tx, &owner, now, Some(source_id)).unwrap(),
+            WebDone::Posted { id: owner_id, duplicate: true },
+        );
     }
 
     #[tokio::test]

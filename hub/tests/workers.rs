@@ -1110,21 +1110,37 @@ fn rustix_kill(pid: i32) {
 #[test]
 fn a_lane_for_an_offline_worker_waits_and_starts() {
     let (mut hub, repo) = lane_hub("");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!("{config}\n[lanes.repos]\nproduct = {:?}\n", repo));
     let w = WorkerBox::new(&hub, "box", 22);
     enrol(&hub, &w, "dev@box", &[]);
     start(&mut hub);
+    let web = Web::new(&hub);
+    let source = web.send("planning", "Make the delivery note on the worker.");
     hub.fixture("ssh", "down", Some(""));
     let open = json!({
-        "key": "later", "title": "Wait for box", "brief": "Work.",
-        "checks": [{ "kind": "command", "argv": ["true"] }],
-        "cwd": repo, "worker": "box",
+        "room":"planning", "post":source.id, "request_id":"worker-later",
+        "key":"later", "title":"Wait for box", "task":"Write the delivery note.",
+        "done":{"kind":"file","path":"delivery.txt"}, "repo":"product", "worker":"box",
     });
-    let queued = lane(&hub, "open", &open).unwrap();
+    let queued = web.ok("web.lane.open", &open);
     let outcome = queued["outcome"].as_str().unwrap();
     assert!(outcome.starts_with("queued: box is offline"), "{queued}");
     assert!(record(&hub, "later").is_null());
     let listed = lane(&hub, "queued", &json!({})).unwrap();
     assert_eq!(listed["queued"][0]["key"], "later", "{listed}");
+    let board = web.ok("web.lanes", &json!({"kind":"queued"}));
+    let target = &board["queued"][0]["target"];
+    assert_eq!(target["key"], "later");
+    assert_eq!(target["source"], source.message.as_str());
+    let thread = format!("web:{}", web::thread_of(source.id));
+    assert_eq!(target["thread"], thread.as_str());
+    for field in ["room", "revision"] {
+        let mut wrong = target.clone();
+        wrong[field] = json!("different");
+        let denied = web.call("web.lane.action", &json!({"target":wrong,"action":"cancel"})).unwrap_err();
+        assert_eq!(denied["code"], "refused", "{denied}");
+    }
     // The worker comes back; the owner's doctor reaches it, and the lane starts there.
     std::fs::remove_file(hub.root.join("bin/ssh-data/down")).unwrap();
     let doctor = hub.cli(&["worker", "doctor", "box"]);
@@ -1134,6 +1150,12 @@ fn a_lane_for_an_offline_worker_waits_and_starts() {
         (r["live"] == true && r["state"] == "running").then_some(r)
     });
     assert_eq!(rec["worker"], "box");
+    let live = web.ok("web.lane.detail", &json!({"kind":"lane","key":"later"}));
+    assert_eq!(live["lane"]["target"]["thread"], thread.as_str());
+    assert_eq!(live["lane"]["target"]["source"], source.message.as_str());
+    assert_eq!(live["lane"]["worker"], "box");
+    let obsolete = web.call("web.lane.detail", &json!({"kind":"queued","key":"later"})).unwrap_err();
+    assert_eq!(obsolete["code"], "not_found");
     assert!(remote_text(&rec).contains("Lane instructions"), "{rec}");
     hub.stop();
 }

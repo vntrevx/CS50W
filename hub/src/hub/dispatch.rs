@@ -57,7 +57,7 @@ struct Method {
     mutating: bool,
 }
 
-const METHODS: [Method; 62] = [
+const METHODS: &[Method] = &[
     Method {
         name: method::STATUS,
         needs: Needs::Any,
@@ -248,6 +248,12 @@ const METHODS: [Method; 62] = [
         mutating: false,
     },
     Method {
+        name: method::WEB_VOICE_JOIN,
+        needs: Needs::Owner,
+        // A stale offer must be evaluated, not replayed from the dispatcher's reply cache.
+        mutating: false,
+    },
+    Method {
         name: method::VOICE_AUDIO,
         needs: Needs::Owner,
         mutating: false,
@@ -298,11 +304,49 @@ const METHODS: [Method; 62] = [
     Method {
         name: method::WEB_ANSWER,
         needs: Needs::Owner,
-        mutating: true,
+        // The durable question ledger and Lead inbox handle retries. Even a repeated request
+        // ID must first prove it still names this question's room, post and recorded answer.
+        mutating: false,
     },
     Method {
         name: method::WEB_DIALOGS,
         needs: Needs::Owner,
+        mutating: false,
+    },
+    Method {
+        name: method::WEB_APPROVALS,
+        needs: Needs::Owner,
+        mutating: false,
+    },
+    Method {
+        name: method::WEB_APPROVAL_DECIDE,
+        needs: Needs::Owner,
+        mutating: true,
+    },
+    Method {
+        name: method::WEB_FORMS,
+        needs: Needs::Owner,
+        mutating: false,
+    },
+    Method {
+        name: method::WEB_FORM_RESPOND,
+        needs: Needs::Owner,
+        mutating: true,
+    },
+    Method {
+        name: method::WEB_LANES,
+        needs: Needs::Owner,
+        mutating: false,
+    },
+    Method {
+        name: method::WEB_LANE_DETAIL,
+        needs: Needs::Owner,
+        mutating: false,
+    },
+    Method {
+        name: method::WEB_LANE_ACTION,
+        needs: Needs::Owner,
+        // Every attempt must match the native revision, not a dispatch-level cache.
         mutating: false,
     },
     Method {
@@ -325,6 +369,36 @@ const METHODS: [Method; 62] = [
         needs: Needs::Owner,
         mutating: true,
     },
+    Method {
+        name: method::WEB_ALERTS,
+        needs: Needs::Owner,
+        mutating: false,
+    },
+    Method {
+        name: method::WEB_ALERT_READ,
+        needs: Needs::Owner,
+        mutating: true,
+    },
+    Method {
+        name: method::WEB_JOB_PREVIEW,
+        needs: Needs::Owner,
+        mutating: true,
+    },
+    Method {
+        name: method::WEB_JOB_ENABLE,
+        needs: Needs::Owner,
+        mutating: true,
+    },
+    Method {
+        name: method::WEB_LIMITS,
+        needs: Needs::Owner,
+        mutating: false,
+    },
+    Method {
+        name: method::WEB_LEAD_START,
+        needs: Needs::Owner,
+        mutating: true,
+    },
     // A worker's details refresh: at most one light check per worker within its cooldown.
     Method {
         name: method::WEB_WORKER_CHECK,
@@ -341,6 +415,12 @@ const METHODS: [Method; 62] = [
         name: method::WEB_MODEL_SET,
         needs: Needs::Owner,
         mutating: true,
+    },
+    Method {
+        name: method::WEB_LANE_OPEN,
+        needs: Needs::Owner,
+        // A repeated request must match the original source and inputs, not just its ID.
+        mutating: false,
     },
     // A lane open's `request_id` is the lane's own dedupe with its digest rule (LANE req. 10), not
     // the dispatcher's reply dedupe, which would answer other inputs with the earlier reply.
@@ -409,9 +489,9 @@ impl Dedupe {
 }
 
 /// An error on its way to the wire.
-struct Failure {
-    code: &'static str,
-    message: String,
+pub(super) struct Failure {
+    pub(super) code: &'static str,
+    pub(super) message: String,
 }
 
 impl From<JobsError> for Failure {
@@ -438,7 +518,7 @@ impl From<crate::store::StoreError> for Failure {
     }
 }
 
-fn params<T: DeserializeOwned>(value: Value) -> Result<T, Failure> {
+pub(super) fn params<T: DeserializeOwned>(value: Value) -> Result<T, Failure> {
     let value = if value.is_null() {
         Value::Object(serde_json::Map::new())
     } else {
@@ -450,7 +530,7 @@ fn params<T: DeserializeOwned>(value: Value) -> Result<T, Failure> {
     })
 }
 
-fn ok<T: Serialize>(value: &T) -> Result<Value, Failure> {
+pub(super) fn ok<T: Serialize>(value: &T) -> Result<Value, Failure> {
     serde_json::to_value(value).map_err(|e| Failure {
         code: code::INTERNAL,
         message: e.to_string(),
@@ -578,6 +658,13 @@ async fn handle(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
         method::PR_LIST => ok(&PrList {
             prs: hub.jobs.pr_list().await?,
         }),
+        method::LEAD_CONFIRM | method::LEAD_RELEASE => {
+            hub.lead
+                .settle(params(raw)?, name == method::LEAD_CONFIRM)
+                .await
+                .map_err(refused)?;
+            Ok(Value::Object(serde_json::Map::new()))
+        }
         lead if lead.starts_with("lead.") => lead_method(hub, lead, raw).await,
         relay if relay.starts_with("telegram.") || relay.starts_with("slack.") => {
             relay_method(hub, relay, raw).await
@@ -588,14 +675,26 @@ async fn handle(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
             .may_stop()
             .map_err(refused)
             .and_then(|()| ok(&hub.stopping())),
-        method::WEB_PEER | method::WEB_PANEL | method::WEB_MUTE | method::WEB_WORKER_CHECK => {
+        method::WEB_PEER | method::WEB_PANEL | method::WEB_MUTE | method::WEB_WORKER_CHECK
+        | method::WEB_ALERTS | method::WEB_ALERT_READ => {
             super::web_ops::call(hub, name, &raw)
                 .await
                 .map_err(|(code, message)| Failure { code, message })
         }
+        method::WEB_JOB_PREVIEW | method::WEB_JOB_ENABLE | method::WEB_LIMITS
+        | method::WEB_LEAD_START => super::web_ops::overview(hub, name, raw).await,
         method::WEB_MODELS | method::WEB_MODEL_SET => super::web_models::call(hub, name, &raw)
             .await
             .map_err(|(code, message)| Failure { code, message }),
+        method::WEB_APPROVALS | method::WEB_APPROVAL_DECIDE => {
+            super::web_approvals::call(hub, name, raw).await
+        }
+        method::WEB_FORMS | method::WEB_FORM_RESPOND => super::web_forms::call(hub, name, raw).await,
+        method::WEB_LANE_OPEN => super::web_lane_open::call(hub, raw).await,
+        method::WEB_LANES | method::WEB_LANE_DETAIL | method::WEB_LANE_ACTION => {
+            super::web_lanes::call(hub, name, raw).await
+        }
+        method::WEB_VOICE_JOIN => voice_method(hub, name, raw).await,
         web if web.starts_with("web.") => hub
             .web
             .call(&hub.lead, &hub.lanes, web, &raw)
@@ -746,7 +845,13 @@ async fn voice_method(hub: &Hub, name: &str, _raw: Value) -> Result<Value, Failu
         "this build has no voice support (build with the `voice` feature)".into()
     });
     if name == method::VOICE_STATUS {
-        return ok(&serde_json::json!({ "state": "off", "reason": reason }));
+        return ok(&serde_json::json!({
+            "state": "off",
+            "reason": reason,
+            "offer_id": null,
+            "active_call": null,
+            "offer_reason": reason,
+        }));
     }
     Err(refused(format!("voice is off: {reason}")))
 }
@@ -813,13 +918,6 @@ async fn lead_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure
             }
         }
         method::LEAD_INBOX => ok(&lead.inbox().await.map_err(refused)?),
-        method::LEAD_CONFIRM | method::LEAD_RELEASE => {
-            let index = p.index.unwrap_or(0);
-            lead.settle(index, name == method::LEAD_CONFIRM)
-                .await
-                .map_err(refused)?;
-            done()
-        }
         method::LEAD_INTERRUPT => ok(&lead.interrupt().await.map_err(refused)?),
         method::LEAD_MODEL => ok(&lead
             .set_model(p.model.as_deref().unwrap_or_default())
@@ -1030,8 +1128,26 @@ async fn health(hub: &Hub) -> Result<Value, Failure> {
     })
 }
 
-/// The account-limits view (WS req. 37-39): off unless enabled; never retries or changes anything.
+/// The local account-limits command (WS req. 37-39); never changes account settings.
 async fn limits(hub: &Hub, refresh: bool) -> Result<Limits, Failure> {
+    let settings = limits_settings(hub)?;
+    let omp = hub.jobs.ctx().omp.clone();
+    let read = omp
+        .usage
+        .read(omp.path().as_deref(), settings.cache, refresh)
+        .await;
+    Ok(limit_view(&settings, read))
+}
+
+/// The browser only projects an existing snapshot; even a missing cache never launches OMP.
+pub(super) fn cached_limits(hub: &Hub) -> Result<Limits, Failure> {
+    let settings = limits_settings(hub)?;
+    let snapshot = hub.jobs.ctx().omp.usage.last();
+    let stale = snapshot.is_none();
+    Ok(limit_view(&settings, crate::omp::usage::Read { snapshot, error: None, stale }))
+}
+
+fn limits_settings(hub: &Hub) -> Result<crate::config::LimitsSettings, Failure> {
     let settings = hub.config().limits.clone();
     if !settings.enabled {
         return Err(Failure {
@@ -1039,11 +1155,10 @@ async fn limits(hub: &Hub, refresh: bool) -> Result<Limits, Failure> {
             message: "the account-limits view is off; set [limits] enabled = true".into(),
         });
     }
-    let omp = hub.jobs.ctx().omp.clone();
-    let read = omp
-        .usage
-        .read(omp.path().as_deref(), settings.cache, refresh)
-        .await;
+    Ok(settings)
+}
+
+fn limit_view(settings: &crate::config::LimitsSettings, read: crate::omp::usage::Read) -> Limits {
     let mut accounts: Vec<LimitAccount> = Vec::new();
     let now = crate::sys::now_ms();
     let (mut without_usage, mut disabled, mut fetched_ms) = (0, 0, None);
@@ -1089,7 +1204,7 @@ async fn limits(hub: &Hub, refresh: bool) -> Result<Limits, Failure> {
             a.notes.push("no weekly window reported".into());
         }
     }
-    Ok(Limits {
+    Limits {
         accounts,
         stale,
         fetched_ms,
@@ -1097,7 +1212,7 @@ async fn limits(hub: &Hub, refresh: bool) -> Result<Limits, Failure> {
         warn_percent: settings.warn_percent,
         without_usage,
         disabled,
-    })
+    }
 }
 
 /// Window lengths of one account's limits.

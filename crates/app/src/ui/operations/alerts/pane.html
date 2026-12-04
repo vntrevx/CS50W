@@ -1,0 +1,26 @@
+<h3>알림 설정</h3>
+<p class="approvals-status" id="op-alert-mute-status" role="status"></p>
+<div class="approvals-controls">
+  <button class="action secondary" id="op-alert-mute" type="button" data-alert-action="mute" disabled>알림 잠시 끄기</button>
+  <button class="action secondary" id="op-alert-unmute" type="button" data-alert-action="unmute" hidden>알림 다시 켜기</button>
+</div>
+<p class="approvals-scope" id="op-alert-suppressed" hidden></p>
+<section class="owner-forms" aria-labelledby="op-recent-title" id="op-alert-recent" hidden>
+  <h3 id="op-recent-title">최근 운영 이벤트</h3>
+  <ul class="approvals-list" id="op-alert-events" aria-labelledby="op-recent-title"></ul>
+</section>
+<section class="owner-forms" aria-labelledby="op-alert-title">
+  <h3 id="op-alert-title" tabindex="-1">알림 기록</h3>
+  <p class="approvals-scope">원문을 열어도 이 목록의 읽음 상태는 바뀌지 않아요.</p>
+  <div class="approvals-controls">
+    <button class="action secondary" id="op-alert-refresh" type="button" data-alert-action="refresh">새로고침</button>
+    <button class="action secondary" id="op-alert-digest" type="button" data-alert-action="digest" aria-expanded="false" aria-controls="op-alert-digest-content" disabled>현재 화면 요약</button>
+  </div>
+  <p class="approvals-status" id="op-alert-digest-content" role="status" hidden></p>
+  <p class="approvals-status" id="op-alert-status" role="status"></p>
+  <ul class="approvals-list" id="op-alert-list" aria-labelledby="op-alert-title"></ul>
+  <div class="approvals-controls" role="group" aria-label="알림 페이지 이동">
+    <button class="action secondary" id="op-alert-newest" type="button" data-alert-action="newest" hidden>최신 알림</button>
+    <button class="action secondary" id="op-alert-older" type="button" data-alert-action="older" hidden>이전 알림</button>
+  </div>
+</section>

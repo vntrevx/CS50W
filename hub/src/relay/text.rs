@@ -1,4 +1,4 @@
-//! Text for chat posts, written from DISC-OUT req. 38-45 and OJ req. 55: splitting into parts of at
+//! Text for relay posts: splitting into parts of at
 //! most a given number of UTF-16 units with code-block repair, pipe-table rendering into aligned
 //! monospace blocks, markdown as Telegram HTML (TELE req. 30, 33), and the outgoing text checks.
 
@@ -6,8 +6,6 @@ use std::fmt::Write as _;
 
 use unicode_width::UnicodeWidthStr;
 
-/// Discord's part limit in UTF-16 code units.
-pub(crate) const DISCORD_LIMIT: usize = 2000;
 /// A rendered table row wider than this leaves the table as it was.
 const TABLE_WIDTH_MAX: usize = 80;
 /// A message longer than this after rendering is left as it was.
@@ -25,7 +23,7 @@ pub(crate) fn one_line(text: &str, max: usize) -> String {
         .collect()
 }
 
-/// Length in UTF-16 code units, the unit Discord counts in.
+/// Length in UTF-16 code units.
 pub(crate) fn utf16_len(text: &str) -> usize {
     text.chars().map(char::len_utf16).sum()
 }
@@ -59,7 +57,7 @@ fn language(text: &str, after: usize) -> Option<String> {
 }
 
 /// Fence state at the end of `text`: open or not, the open block's language, and where its opener
-/// starts. Every run of three or more backticks toggles a block (Discord's pairing).
+/// starts. A run of three or more backticks toggles a block.
 #[derive(Debug, Default, Clone)]
 struct Fence {
     open: bool,

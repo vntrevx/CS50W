@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::Hub;
+use super::dispatch::{self, Failure as RpcFailure};
 use crate::proto::{code, method};
 
 type Failure = (&'static str, String);
@@ -42,8 +43,80 @@ struct MuteParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AlertsParams {
+    before: Option<i64>,
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlertReadParams {
+    room: String,
+    post: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorkerParams {
     name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobPreviewParams {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobEnableParams {
+    name: String,
+    ack: bool,
+    request_id: String,
+}
+
+pub(super) async fn overview(hub: &Hub, method: &str, raw: Value) -> Result<Value, RpcFailure> {
+    match method {
+        method::WEB_JOB_PREVIEW => {
+            let params: JobPreviewParams = dispatch::params(raw)?;
+            job_name(&params.name)?;
+            dispatch::ok(&hub.jobs.web_job_preview(&params.name).await?)
+        }
+        method::WEB_JOB_ENABLE => {
+            let params: JobEnableParams = dispatch::params(raw)?;
+            job_name(&params.name)?;
+            if params.request_id.is_empty()
+                || params.request_id.len() > 128
+                || params.request_id.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(rpc_failure(bad("invalid request ID".into())));
+            }
+            hub.jobs.web_job_enable(&params.name, params.ack).await?;
+            Ok(json!({}))
+        }
+        method::WEB_LIMITS => {
+            empty(method, &raw).map_err(rpc_failure)?;
+            dispatch::ok(&dispatch::cached_limits(hub)?)
+        }
+        method::WEB_LEAD_START => {
+            empty(method, &raw).map_err(rpc_failure)?;
+            let phase = hub.lead.start_web().await.map_err(|text| rpc_failure(refused(text)))?;
+            Ok(json!({ "phase": phase }))
+        }
+        _ => Err(rpc_failure((code::UNKNOWN_METHOD, format!("unknown method '{method}'")))),
+    }
+}
+
+fn job_name(name: &str) -> Result<(), RpcFailure> {
+    if crate::config::valid_name(name) {
+        Ok(())
+    } else {
+        Err(rpc_failure(bad("invalid job name".into())))
+    }
+}
+
+fn rpc_failure((code, message): Failure) -> RpcFailure {
+    RpcFailure { code, message }
 }
 
 /// `web.peer {pids}` → `{owner}`; `web.panel {}` → the panel view; `web.mute {minutes}` → the
@@ -58,12 +131,33 @@ pub(super) async fn call(hub: &Hub, name: &str, raw: &Value) -> Result<Value, Fa
             Ok(json!({ "owner": outside_sessions(hub, &p.pids).await }))
         }
         method::WEB_PANEL => {
-            empty(raw)?;
-            hub.jobs.web_panel().await.map_err(refused)
+            empty(name, raw)?;
+            let mut panel = hub.jobs.web_panel().await.map_err(refused)?;
+            panel["lead_can_start"] = json!(hub.lead.check_web_start().await.is_ok());
+            Ok(panel)
         }
         method::WEB_MUTE => {
             let p: MuteParams = params(raw)?;
             hub.jobs.web_mute(p.minutes).await.map_err(refused)
+        }
+        method::WEB_ALERTS => {
+            let p: AlertsParams = params(raw)?;
+            let limit = p.limit.unwrap_or(20);
+            if p.before.is_some_and(|id| id <= 0) || !(1..=50).contains(&limit) {
+                return Err(bad("invalid alerts page bounds".into()));
+            }
+            hub.jobs.web_alerts(p.before, limit).await.map_err(refused)
+        }
+        method::WEB_ALERT_READ => {
+            let p: AlertReadParams = params(raw)?;
+            if !crate::config::valid_name(&p.room) || p.post <= 0 {
+                return Err(bad("invalid alert identity".into()));
+            }
+            if hub.jobs.web_read_alert(p.room, p.post).await.map_err(refused)? {
+                Ok(json!({}))
+            } else {
+                Err((code::NOT_FOUND, "no such operations notice in this room".into()))
+            }
         }
         method::WEB_WORKER_CHECK => {
             let p: WorkerParams = params(raw)?;
@@ -152,11 +246,11 @@ fn params<T: DeserializeOwned>(raw: &Value) -> Result<T, Failure> {
     serde_json::from_value(value).map_err(|e| bad(format!("bad params: {e}")))
 }
 
-fn empty(raw: &Value) -> Result<(), Failure> {
+fn empty(method: &str, raw: &Value) -> Result<(), Failure> {
     if raw.is_null() || raw.as_object().is_some_and(serde_json::Map::is_empty) {
         Ok(())
     } else {
-        Err(bad("web.panel takes no params".into()))
+        Err(bad(format!("{method} takes no params")))
     }
 }
 

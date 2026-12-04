@@ -1,7 +1,8 @@
 //! Browser workspace state and the outcome of submitting one web inbox message.
 
+use crate::approvals::Inbox;
 use crate::board::Board;
-use crate::ops::{self, SendReceipt};
+use crate::ops::{self, Draft, SendReceipt};
 use crate::transcript::Transcript;
 use proto::Reply;
 
@@ -21,6 +22,8 @@ pub enum Connection {
 pub enum LeadState {
     Unknown,
     Unavailable,
+    Stopped,
+    Blocked,
     Ready,
     Working,
 }
@@ -32,13 +35,15 @@ pub struct Workspace {
     /// The gate on this computer admits the browser without a pairing code to forget.
     pub local: bool,
     pub lead: LeadState,
+    pub(crate) lead_session: Option<proto::lead::SessionKey>,
     pub model: Option<String>,
     pub(crate) messages: Transcript,
     /// The shown room, its post cursors and the room list.
     pub(crate) board: Board,
-    /// The last request whose arrival is not settled. Sending the same text to the same room
-    /// again reuses its request ID, so the hub stores it at most once.
-    pub(super) pending: Option<Pending>,
+    pub(crate) approvals: Inbox,
+    pub(crate) lanes: crate::lane_board::LaneBoard,
+    /// Unsettled requests in this tab; identical retries reuse the original request ID.
+    pub(super) pending: Vec<Pending>,
     pub notice: Option<String>,
     pub sending: bool,
     /// Advances only for a receipt acknowledging this exact submission.
@@ -62,10 +67,13 @@ impl Workspace {
             paired,
             local: false,
             lead: LeadState::Unknown,
+            lead_session: None,
             model: None,
             messages: Transcript::new(),
             board: Board::new(),
-            pending: None,
+            approvals: Inbox::default(),
+            lanes: crate::lane_board::LaneBoard::default(),
+            pending: Vec::new(),
             notice: None,
             sending: false,
             submitted: 0,
@@ -73,6 +81,19 @@ impl Workspace {
             connection_notice: None,
             send_notice: None,
             read_notice: None,
+        }
+    }
+
+    pub(super) fn matches_model_target(&self, call: &crate::ops::Call) -> bool {
+        let crate::ops::Call::SetModel { lane, handle, session_id, .. } = call else { return true };
+        self.board.models.as_ref().is_some_and(|(key, models)| {
+            key == lane && &models.handle == handle && &models.session_id == session_id
+        }) && match lane {
+            None => self.lead_session.as_ref().is_some_and(|live|
+                &live.handle == handle && live.session_id.as_ref() == Some(session_id)),
+            Some(key) => self.board.lanes.iter().flatten().any(|live|
+                &live.key == key && live.live && live.state == "running"
+                && live.session_id.as_ref() == Some(session_id)),
         }
     }
 
@@ -100,27 +121,56 @@ impl Workspace {
 /// One browser submission; the transcript shows it as sending until the hub stores it.
 pub(super) struct Submission {
     pub(super) request_id: String,
+    pub(super) room: String,
 }
 
 /// A request whose arrival is unsettled, kept for an idempotent resend.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Pending {
     pub(super) room: String,
-    pub(super) text: String,
+    #[serde(flatten)]
+    pub(super) draft: Draft,
     pub(super) request_id: String,
 }
 
 impl Workspace {
-    /// The request ID for sending `text` to the shown room: the unsettled request's when it is
-    /// the same message, otherwise `fresh`.
-    pub(super) fn request_for(&self, text: &str, fresh: impl FnOnce() -> Option<String>) -> Option<String> {
-        match &self.pending {
-            Some(p) if p.room == self.board.room && p.text == text => Some(p.request_id.clone()),
-            _ => fresh(),
+    /// An identical retry must match the room, source, text and actual attachment bytes.
+    pub(super) fn request_for(
+        &self,
+        room: &str,
+        draft: &Draft,
+        fresh: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        self.pending
+            .iter()
+            .find(|p| p.room == room && p.draft == *draft)
+            .map(|p| p.request_id.clone())
+            .or_else(fresh)
+    }
+
+    pub(super) fn record_pending(&mut self, next: Pending) {
+        self.pending.retain(|p| p.request_id != next.request_id);
+        self.pending.push(next);
+    }
+
+    /// A history read can prove a send the browser did not receive a receipt for.
+    pub(super) fn reconcile_posts(&mut self) -> Vec<Pending> {
+        if self.sending {
+            return Vec::new();
         }
+        let room = &self.board.room;
+        let confirmed: Vec<_> = self.pending.extract_if(.., |p| {
+            &p.room == room && self.messages.has_request(&p.request_id)
+        }).collect();
+        if !confirmed.is_empty() && !self.pending.iter().any(|p| &p.room == room) {
+            self.send_notice = Some("이전 요청이 접수된 것을 확인했어요.".into());
+            self.update_notice();
+        }
+        confirmed
     }
 }
 
+pub(super) const PENDING_MAX: usize = 8;
 pub(super) const SEND_UNCERTAIN: &str =
     "요청이 접수됐는지 확인할 수 없어요. 다시 보내기 전에 대화 내역을 확인해 주세요.";
 const INBOX_OFF: &str = "웹 수신함이 꺼져 있어 보내지 못했어요. Cataly 설정에서 [web] 수신함을 켜 주세요.";
@@ -133,9 +183,10 @@ impl Workspace {
             Reply::Ok(value) => match serde_json::from_value::<SendReceipt>(value) {
                 Ok(receipt) => {
                     self.submitted = self.submitted.wrapping_add(1);
-                    self.pending = None;
-                    self.messages
-                        .accept_sending(&request.request_id, receipt.id);
+                    self.pending.retain(|p| p.request_id != request.request_id);
+                    if self.board.room == request.room {
+                        self.messages.accept_sending(&request.request_id, receipt.id);
+                    }
                     receipt
                         .duplicate
                         .then(|| "같은 요청이 이미 접수되어 다시 보내지 않았어요.".to_owned())
@@ -151,7 +202,7 @@ impl Workspace {
             }
             Reply::Err(error) => {
                 // The composer keeps the refused text for another attempt.
-                self.pending = None;
+                self.pending.retain(|p| p.request_id != request.request_id);
                 self.messages.withdraw_sending(&request.request_id);
                 Some(if error.message.starts_with("web inbox is off") {
                     INBOX_OFF.to_owned()

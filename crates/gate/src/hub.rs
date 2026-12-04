@@ -49,7 +49,7 @@ impl std::fmt::Display for CallError {
     }
 }
 
-/// Sends one request and returns its `ok` value.
+/// Sends one local owner request and returns its unprojected `ok` value.
 pub async fn call(socket: &Path, method: &str, params: Value) -> Result<Value, CallError> {
     let request = Request::new(1, method, params);
     let reply = tokio::time::timeout(CALL_TIMEOUT, async {
@@ -72,7 +72,7 @@ pub async fn call(socket: &Path, method: &str, params: Value) -> Result<Value, C
     }
 }
 
-/// Fetch the browser's Lead projection without decoding unrelated hub fields.
+/// Fetch the browser's compact Lead projection using the raw status method internally.
 pub async fn lead_status(socket: &Path, id: u64) -> Result<StatusView, CallError> {
     let request = Request::new(id, "lead.status", serde_json::json!({}));
     tokio::time::timeout(CALL_TIMEOUT, async {

@@ -23,10 +23,10 @@ use serde_json::Value;
 use support::web::{HOME, Web};
 use support::github::FakeGithub;
 use support::release::{
-    SEED, V1, bump, command_link, copy_tree, hub_version, installed_hub, release, root, run,
-    sha256, sign_folder, stop_hub, target, text, trust_test_key, variant, with_env,
+    SEED, V1, bump, command_link, copy_tree, hub_version, installed_hub, public_archive, release,
+    root, run, sha256, sign_folder, stop_hub, target, text, trust_test_key, variant, with_env,
 };
-use support::{ADMISSION, BIN, TestHub};
+use support::{BIN, TestHub};
 
 /// A sandbox home with the test release key.
 fn sandbox(config: &str) -> TestHub {
@@ -122,11 +122,60 @@ fn assert_layout(hub: &TestHub) -> (PathBuf, PathBuf) {
     (program, ext)
 }
 
+fn assert_public(hub: &TestHub, version: &str) {
+    let public = root(hub).join("current/public");
+    assert_eq!(
+        std::fs::read_to_string(public.join("index.html")).unwrap(),
+        format!("<!doctype html><title>{version}</title>")
+    );
+    assert_eq!(
+        std::fs::read(public.join("assets/app.js")).unwrap(),
+        b"console.log(1);"
+    );
+}
+
+#[test]
+fn bootstrap_refuses_unsigned_foreign_and_tampered_assets_before_invoking_the_candidate() {
+    let hub = sandbox("");
+    let folder = hub.root.join("release");
+    std::fs::create_dir(&folder).unwrap();
+    // This fixture is only an execution witness. It never writes to the program or config folder.
+    std::fs::write(
+        folder.join(format!("cataly-web-{V1}-{}", target())),
+        "#!/bin/sh\nprintf 'invoked\\n' > \"$HOME/candidate-invoked\"\n",
+    )
+    .unwrap();
+    std::fs::write(folder.join(format!("cataly-web-{V1}.ts")), "// fixture").unwrap();
+    public_archive(&folder, V1);
+    let signature = folder.join("SHA256SUMS.sig");
+    let public = folder.join(format!("cataly-web-{V1}-public.tar"));
+    let refused = |reason| {
+        let out = install_sh(&hub, &folder);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        assert!(text(&out).contains(reason), "{}", text(&out));
+        assert!(!hub.root.join("home/candidate-invoked").exists());
+        assert!(!root(&hub).exists(), "nothing was installed");
+    };
+
+    sign_folder(&folder, SEED);
+    std::fs::remove_file(&signature).unwrap();
+    refused("has no SHA256SUMS.sig");
+    sign_folder(&folder, [3; 32]);
+    refused("does not match SHA256SUMS and the trusted release key");
+    sign_folder(&folder, SEED);
+    append(&folder.join("SHA256SUMS"), b"\n");
+    refused("does not match SHA256SUMS and the trusted release key");
+    sign_folder(&folder, SEED);
+    append(&public, b"changed after signing");
+    refused("public.tar does not match SHA256SUMS");
+}
+
 /// Check 1 and the refusals of check 3: install through install.sh, layout and modes, both links,
 /// a reinstall that changes nothing, and each refused candidate leaving everything as it was.
 #[test]
 fn install_reinstall_and_refusals() {
     let hub = sandbox("");
+    std::fs::remove_file(hub.config_path()).unwrap();
     let r1 = release(&hub.root.join("r1"), &variant(V1, false), V1);
     let started = Instant::now();
     let out = install_sh(&hub, &r1);
@@ -142,11 +191,8 @@ fn install_reinstall_and_refusals() {
     let v: Value = serde_json::from_slice(&version.stdout).unwrap();
     assert_eq!(v["version"], V1);
     assert_eq!(v["target"], target());
-    // Install leaves the config as the sandbox wrote it: empty but for `TestHub`'s admission floors.
-    assert!(
-        !hub.root.join("config/cataly/config.toml").exists()
-            || std::fs::read_to_string(hub.config_path()).unwrap() == ADMISSION
-    );
+    assert!(!hub.config_path().exists(), "a clean home receives no config");
+    assert_public(&hub, V1);
     assert!(
         !hub.root.join("state/cataly").exists(),
         "install creates no state"
@@ -193,6 +239,9 @@ fn install_reinstall_and_refusals() {
     let d = copy("tampered-ext");
     append(&d.join(&ext_name), b"// x\n");
     assert!(refused(&d, "tampered extension").contains("does not match"));
+    let d = copy("tampered-public");
+    append(&d.join(format!("cataly-web-{V1}-public.tar")), b"x");
+    assert!(refused(&d, "tampered browser assets").contains("does not match"));
     let d = copy("missing-line");
     std::fs::remove_file(d.join(&ext_name)).unwrap();
     sign_folder(&d, SEED);
@@ -288,6 +337,7 @@ fn update_rollback_and_repair() {
         &["install", "--from", r1.to_str().unwrap()],
     );
     assert!(out.status.success(), "{}", text(&out));
+    let config = std::fs::read(hub.config_path()).unwrap();
 
     // --no-restart switches the files and leaves the running hub on its version.
     hub.start();
@@ -317,6 +367,24 @@ fn update_rollback_and_repair() {
     assert_eq!(s["previous"]["version"], V1);
     let version = run(&hub, &command_link(&hub), &["version", "--json"]);
     assert!(String::from_utf8_lossy(&version.stdout).contains(&v2));
+    assert_public(&hub, &v2);
+    assert_eq!(std::fs::read(hub.config_path()).unwrap(), config);
+    let history = std::fs::read(store(&hub)).unwrap();
+
+    // Changing only an asset below index.html does not allow a rollback to start or switch.
+    let old_asset = root(&hub).join(format!("versions/{V1}/public/assets/app.js"));
+    let original = std::fs::read(&old_asset).unwrap();
+    std::fs::set_permissions(&old_asset, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&old_asset, b"console.log(2);").unwrap();
+    std::fs::set_permissions(&old_asset, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let before = snapshot(&hub);
+    let out = run(&hub, &command_link(&hub), &["rollback", "--expect", V1]);
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out));
+    assert!(text(&out).contains("public does not match its record"), "{}", text(&out));
+    assert_eq!(snapshot(&hub), before);
+    std::fs::set_permissions(&old_asset, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&old_asset, original).unwrap();
+    std::fs::set_permissions(&old_asset, std::fs::Permissions::from_mode(0o444)).unwrap();
 
     rollback_refuses_another_previous(&hub);
     let out = run(&hub, &command_link(&hub), &["rollback", "--expect", V1]);
@@ -325,6 +393,9 @@ fn update_rollback_and_repair() {
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(s["current"]["version"], V1);
     assert_eq!(s["previous"]["version"], v2.as_str());
+    assert_public(&hub, V1);
+    assert_eq!(std::fs::read(hub.config_path()).unwrap(), config);
+    assert_eq!(std::fs::read(store(&hub)).unwrap(), history);
     assert_eq!(
         std::fs::read_to_string(root(&hub).join("silenced")).unwrap(),
         v2
@@ -473,6 +544,7 @@ fn restart_switches_back_and_holds_while_busy() {
     assert_eq!(hub_version(&hub).as_deref(), Some(v2.as_str()));
     let (_, s) = status_install(&hub);
     assert_eq!(s["current"]["version"], v2.as_str());
+    assert_eq!(s["previous"]["version"], V1, "the failed v3 is not a rollback target");
     stop_hub(&hub);
 }
 
@@ -1083,7 +1155,7 @@ fn unknown_capability_and_install_sh_downgrades_are_refused() {
         assert!(refused_for_the_store(&out, version), "{}", text(&out));
         assert!(
             String::from_utf8_lossy(&out.stderr).contains(&format!(
-                "the installed Cataly refused {version}; nothing was installed"
+                "the installed Cataly Web refused {version}; nothing was installed (preflight exited 6)"
             )),
             "{}",
             text(&out)

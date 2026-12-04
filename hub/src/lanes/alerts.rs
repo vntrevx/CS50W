@@ -1,8 +1,7 @@
 //! Lane alerts (COORD req. 8-10; WS req. 18-27): where an alert for the owner goes and its words.
-//! An alert the owner should see posts in the lane's own thread, else in the Discord room the lane
-//! started from, where he follows the lane; his home room gets it only when the lane has neither
-//! or that post fails, so he still hears of a held lane while no lead runs. The lead hears every
-//! alert either way. The owner reads one or two plain sentences in `[hub] language` (DESIGN 12.2
+//! An alert for the owner posts in the lane's web thread or source room. It falls back to the
+//! home room when neither exists or the post fails. The lead hears every alert either way.
+//! The owner reads one or two plain sentences in `[hub] language` (DESIGN 12.2
 //! A19), as in the hub's other owner notices; the facts for the lead (reasons, times, counters,
 //! the session) stay in the event's `detail` field, which the lead's copy carries.
 
@@ -287,7 +286,7 @@ impl<R: Runtime> Lanes<R> {
         });
     }
 
-    /// Posts an alert's words in the lane's room; true once Discord confirmed it.
+    /// Posts an alert in the lane's web room; true once the post is durable.
     async fn post_alert(&self, key: &str, what: &str, words: &str) -> bool {
         let Ok((rec, _)) = self.load(key).await else {
             return false;

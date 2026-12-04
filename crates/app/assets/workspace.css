@@ -83,6 +83,95 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:fo
 .connection::before { content: ""; inline-size: 8px; block-size: 8px; border-radius: 50%; background: var(--control-line); }
 .connection.is-connected::before { background: var(--accent); }
 
+.approvals-dialog {
+  inline-size: min(calc(100% - var(--gutter) - var(--gutter)), var(--measure));
+  max-block-size: calc(100dvb - var(--gutter) - var(--gutter));
+  padding: 0;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+}
+.approvals-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; }
+.approvals-dialog::backdrop { background: rgb(15 23 16 / 60%); }
+.approvals-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 16px clamp(16px, 4vw, 28px);
+  border-block-end: 1px solid var(--line);
+}
+.approvals-header h2 { margin: 0; font-size: 1.5625rem; line-height: 1.25; word-break: keep-all; }
+.approvals-body {
+  min-block-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 16px clamp(16px, 4vw, 28px) 24px;
+  scrollbar-color: var(--control-line) transparent;
+  scrollbar-width: thin;
+}
+.approvals-body:focus-visible { outline-offset: -3px; }
+.approvals-scope, .approvals-status, .approvals-outcome, .approval-origin {
+  margin: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+}
+.approvals-controls, .approval-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.approvals-controls { margin: 16px 0; }
+.approvals-controls > .action[aria-disabled="true"], .approval-actions > .action:disabled {
+  cursor: not-allowed;
+  border-color: var(--line);
+  background: var(--wash);
+  color: var(--muted);
+}
+.approvals-status { font-variant-numeric: tabular-nums; }
+.approvals-outcome:not(:empty) { margin-block-start: 8px; }
+.approvals-status[data-state="error"], .approvals-outcome[data-error] { color: var(--danger); }
+.approvals-list { list-style: none; margin: 0; padding: 0; }
+.approval-card { margin-block-start: 20px; padding-block-start: 16px; border-block-start: 1px solid var(--line); }
+.approval-title { margin: 0 0 6px; font-size: 1.25rem; line-height: 1.35; }
+.approval-origin { font-size: 0.875rem; font-weight: 550; }
+.approval-message { margin: 8px 0 12px; white-space: pre-wrap; }
+.approval-title, .approval-message { overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.approval-actions { justify-content: end; }
+
+.owner-forms { margin-block-start: 24px; padding-block-start: 16px; border-block-start: 1px solid var(--line); }
+.owner-forms > h3 { margin: 0 0 6px; font-size: 1.25rem; line-height: 1.35; }
+#owner-forms-local:not([hidden]) { margin-block-start: 8px; }
+.owner-form-card .approval-title { font-size: 1.125rem; }
+.owner-form-controls, .owner-form-field { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+.owner-form-field { margin-block-end: 16px; }
+.owner-form-label { max-inline-size: 100%; margin-block-end: 4px; padding: 0; font-weight: 650; }
+.owner-form-label, .owner-form-option > span, .owner-form-error { overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.owner-form-option {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  min-block-size: 44px;
+  padding-block: 8px;
+  cursor: pointer;
+}
+.owner-form-option input { inline-size: 18px; block-size: 18px; margin: 4px 0 0; accent-color: var(--accent); }
+.owner-form-option-detail { display: block; color: var(--muted); white-space: pre-wrap; }
+.owner-form-custom { display: grid; gap: 4px; margin-block-start: 8px; font-weight: 550; }
+.owner-form-input {
+  inline-size: 100%;
+  min-block-size: 44px;
+  padding: 9px 12px;
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  font-weight: 400;
+}
+.owner-form-hint { margin: 4px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+textarea.owner-form-input { resize: vertical; }
+.owner-form-error { margin: 0; color: var(--danger); }
+.owner-form-error:not(:empty) { margin-block-end: 8px; }
+
 .conversation { min-block-size: 0; overflow: auto; scrollbar-color: var(--control-line) transparent; scrollbar-width: thin; }
 /* Anchor the scrolling viewport at the newest message without forcing layout on each append.
    Only the container is reversed; the transcript stays in chronological reading order. */
@@ -107,6 +196,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:fo
 .pair-panel h2 { font-size: 1.25rem; margin: 0 0 6px; line-height: 1.4; }
 .pair-panel p { color: var(--muted); font-size: 0.875rem; margin: 0 0 16px; }
 .pair-panel code { color: var(--accent); }
+#first-run summary { cursor: pointer; font-weight: 650; }
+#first-run[open] summary { margin-block-end: 12px; }
+#first-run > code { overflow-wrap: anywhere; }
 .pair-fields { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px 12px; }
 .field { display: grid; gap: 4px; font-size: 0.875rem; font-weight: 550; }
 .token, .draft { width: 100%; min-inline-size: 0; padding: 9px 12px; border: 1px solid var(--control-line); border-radius: var(--radius); background: var(--surface); }
@@ -148,11 +240,45 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:fo
 .message.owner[data-delivery] .message-text { background: var(--surface); outline: 1px dashed var(--control-line); outline-offset: -1px; }
 .message.owner[data-delivery="uncertain"] .message-text { outline-color: var(--danger); }
 .message.owner[data-delivery="uncertain"] .message-delivery { color: var(--danger); }
+.message[tabindex="-1"]:focus { outline: 2px solid var(--focus); outline-offset: 4px; border-radius: var(--radius); }
+.message-title { font-weight: 650; margin: 0 0 6px; overflow-wrap: anywhere; }
+.message-time { margin-inline-start: 4px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.message-text:empty { display: none; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-block-start: 8px; min-inline-size: 0; }
+.chip {
+  max-inline-size: 100%;
+  min-block-size: 44px;
+  padding: 4px 10px;
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 0.875rem;
+  line-height: 1.35;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.chip:hover:not(:disabled) { background: var(--wash); }
+.chip:disabled { border-color: var(--line); color: var(--muted); cursor: not-allowed; }
+.quote-action { margin-block-start: 6px; }
+.source-action { color: var(--accent); margin-block-end: 6px; }
+.posted-question { margin-block-start: 8px; }
+.question-fields { display: grid; justify-items: start; gap: 8px; min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+.question-fields .field { inline-size: 100%; }
+.chip-note { margin: 8px 0 0; color: var(--muted); font-size: 0.875rem; }
 
 .footer { border-block-start: 1px solid var(--line); background: var(--canvas); }
 .footer .content { padding-block: 12px 16px; }
 .composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px 12px; }
 .composer .field { min-inline-size: 0; }
+.composer-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: end; }
+.composer-context, .composer-files { grid-column: 1 / -1; }
+.composer-context:not([hidden]), .composer-files:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.composer-files { margin: 0; padding: 0; list-style: none; }
+.composer-files li { display: flex; align-items: center; gap: 8px; max-inline-size: 100%; min-inline-size: 0; padding-inline-start: 10px; background: var(--wash); border-radius: var(--radius); }
+.composer-files li > span { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.875rem; }
+.composer-files li > button { flex: none; }
 .draft { resize: vertical; min-block-size: 54px; max-block-size: 25dvh; }
 .help, .notice { margin: 6px 0 0; color: var(--muted); font-size: 0.875rem; overflow-wrap: anywhere; }
 .model-label { display: block; }
@@ -170,4 +296,45 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:fo
 @media (max-width: 24rem) {
   .pair-fields { grid-template-columns: minmax(0, 1fr); }
   .pair-fields .action { justify-self: start; }
+  .composer { grid-template-columns: minmax(0, 1fr); }
 }
+
+.lane-dialog { overflow-wrap: anywhere; }
+.lane-dialog h3, .lane-dialog h4 { margin: 0 0 8px; }
+.lane-dialog h3 { font-size: 1.25rem; }
+.lane-dialog p { margin-block: 4px 8px; }
+.lane-dialog .lane-create fieldset {
+  display: grid;
+  min-inline-size: 0;
+  gap: 12px;
+  border: 0;
+  padding: 0 0 16px;
+  margin: 0;
+}
+.lane-create fieldset > button { justify-self: start; }
+.lane-dialog .lane-group, .lane-dialog .lane-detail {
+  border-block-start: 1px solid var(--line);
+  padding-block: 16px 8px;
+}
+.lane-dialog .lane-group ul { list-style: none; padding: 0; margin: 0; }
+.lane-dialog .lane-row { padding-block: 6px; }
+.lane-dialog .lane-row button { text-align: start; }
+.lane-dialog .lane-provenance { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
+.lane-dialog .lane-evidence { margin-block: 12px; }
+.lane-dialog .lane-evidence > summary { cursor: pointer; font-weight: 650; padding-block: 4px; }
+.lane-dialog .lane-text { white-space: pre-wrap; unicode-bidi: plaintext; }
+.lane-dialog .lane-meta { color: var(--muted); }
+.lane-dialog .lane-fail { color: var(--danger); }
+.lane-dialog #lanes-actions:not([hidden]) { margin-block-end: 16px; }
+.lane-dialog #lanes-note-field[hidden] { display: none; }
+.lane-dialog #lanes-action-buttons { justify-content: start; margin-block-start: 8px; }
+.lane-dialog .lane-tabs > button[aria-pressed="true"] {
+  background: var(--wash);
+  font-weight: 650;
+}
+.lane-dialog #lanes-receipt:not(:empty) { margin-block: 8px; }
+.lane-dialog #lanes-pages[hidden] { display: none; }
+
+.voice-dialog { overflow-wrap: anywhere; }
+.voice-consent:not([hidden]) { display: flex; gap: .65rem; align-items: baseline; margin: 1rem 0; }
+.voice-dialog #voice-notes li { white-space: pre-wrap; unicode-bidi: plaintext; }

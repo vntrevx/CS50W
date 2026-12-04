@@ -63,6 +63,8 @@ async fn dialogs<T: Runtime>(lead: &Arc<Lead<T>>, lanes: &Arc<Lanes<T>>) -> Valu
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Answer {
+    room: String,
+    post: i64,
     question: String,
     option: Option<usize>,
     text: Option<String>,
@@ -82,8 +84,10 @@ async fn answer<T: Runtime>(
         .read(move |r| r.question(&id))
         .await?
         .ok_or_else(|| WebError::missing("no such question"))?;
-    if q.room.as_deref().is_none_or(|r| !crate::config::valid_name(r)) {
-        return Err(WebError::refused("this question was not posted in a web room"));
+    if !crate::config::valid_name(&p.room) || p.post <= 0 || q.room.as_ref() != Some(&p.room)
+        || q.message.as_deref().and_then(|m| m.parse::<i64>().ok()) != Some(p.post)
+    {
+        return Err(WebError::refused("this question does not belong to this room and post"));
     }
     let outcome = match (p.option, p.text.as_deref().map(str::trim)) {
         (Some(n), None) if (1..=q.options.len()).contains(&n) => {

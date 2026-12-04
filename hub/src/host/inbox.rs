@@ -32,6 +32,7 @@ use serde::Serialize;
 
 use super::{Control, DeliverOutcome, Delivery, Status, Timing};
 use crate::omp::transcript::{self, Found};
+use crate::proto::Settlement;
 use crate::store::host::{Admit, Admitted, DeliveryRow, HostDone, HostWrite, InboxRow};
 use crate::store::{Store, StoreError};
 use crate::sys::now_ms;
@@ -109,6 +110,8 @@ pub(crate) struct Receipt {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Listed {
     pub(crate) index: usize,
+    pub(crate) inbox_id: i64,
+    pub(crate) delivery_id: Option<String>,
     pub(crate) state: String,
     pub(crate) sender: String,
     pub(crate) queued_ms: i64,
@@ -705,6 +708,8 @@ impl Mailbox {
                 (
                     Listed {
                         index: n + 1,
+                        inbox_id: row.id,
+                        delivery_id: row.delivery_id.clone(),
                         state: row.state.clone(),
                         sender: row.sender.clone(),
                         queued_ms: row.created_ms,
@@ -718,27 +723,52 @@ impl Mailbox {
     }
 
     /// Confirms (it arrived) or releases (deliver it again) an in-doubt entry (COORD req. 22).
-    pub(crate) async fn settle(&self, index: usize, confirm: bool) -> Result<(), String> {
-        let list = self.list().await.map_err(|e| e.to_string())?;
-        let count = list.len();
-        let Some((_, row)) = list.into_iter().nth(index.wrapping_sub(1)) else {
-            return Err(format!("no entry {index}; the inbox has {count}"));
+    pub(crate) async fn settle(&self, settlement: Settlement, confirm: bool) -> Result<(), String> {
+        let (inbox_id, delivery_id) = match settlement {
+            Settlement::Exact {
+                inbox_id,
+                delivery_id,
+            } => (inbox_id, delivery_id),
+            Settlement::Index { index } => {
+                let target = self.target.clone();
+                let rows = self
+                    .store
+                    .read(move |r| r.inbox_open(&target))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let count = rows.len();
+                let Some(row) = rows.into_iter().nth(index.wrapping_sub(1)) else {
+                    return Err(format!("no entry {index}; the inbox has {count}"));
+                };
+                if row.state != "in_doubt" {
+                    return Err(format!(
+                        "entry {index} is {}, only in-doubt entries can be confirmed or released",
+                        row.state
+                    ));
+                }
+                let delivery_id = row
+                    .delivery_id
+                    .ok_or_else(|| format!("in-doubt entry {index} has no delivery ID"))?;
+                (row.id, delivery_id)
+            }
         };
-        if row.state != "in_doubt" {
-            return Err(format!(
-                "entry {index} is {}, only in-doubt entries can be confirmed or released",
-                row.state
-            ));
-        }
-        self.store
+        let done = self
+            .store
             .host(HostWrite::Settle {
                 target: self.target.clone(),
-                inbox_id: row.id,
+                inbox_id,
+                delivery_id,
                 confirm,
             })
             .await
             .map_err(|e| e.to_string())?;
-        Ok(())
+        match done {
+            HostDone::Rows(1) => Ok(()),
+            HostDone::Rows(0) => {
+                Err("the inbox delivery is no longer in doubt; refresh the inbox".into())
+            }
+            other => Err(format!("unexpected store answer {other:?}")),
+        }
     }
 
     /// Ends every row not yet written; they belonged to a run that is over. Returns their count.
@@ -1701,14 +1731,106 @@ mod tests {
         assert_eq!(fake.seen("prompt").len(), 1);
         let list = mailbox.list().await.unwrap();
         assert_eq!(list[0].0.state, "in_doubt");
-        assert!(mailbox.settle(2, true).await.is_err());
-        mailbox.settle(1, false).await.unwrap();
+        assert!(
+            mailbox
+                .settle(Settlement::Index { index: 2 }, true)
+                .await
+                .is_err()
+        );
+        mailbox
+            .settle(Settlement::Index { index: 1 }, false)
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(1)).await;
         mailbox.flush(Some(&*session), false).await.unwrap();
         assert_eq!(
             fake.seen("prompt").len(),
             2,
             "released entries go out again"
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_inbox_settlement_refuses_stale_and_foreign_deliveries() {
+        let (store, _writer, _dir) = open_temp("inbox-exact-settlement");
+        let mailbox = Mailbox {
+            target: LEAD.into(),
+            store: store.clone(),
+        };
+        let other = Mailbox {
+            target: "other".into(),
+            store: store.clone(),
+        };
+        let (_, id) = mailbox.admit(&owner("inspect this receipt", None)).await.unwrap();
+        let id = id.unwrap();
+        let mark_in_doubt = |delivery_id: &'static str| {
+            let store = &store;
+            async move {
+                store
+                    .host(HostWrite::Send {
+                        delivery: DeliveryRow {
+                            id: delivery_id.into(),
+                            target: LEAD.into(),
+                            handle: "h".into(),
+                            session_id: "s".into(),
+                            session_file: "/f".into(),
+                            kind: "wake".into(),
+                            text: format!("[cataly:{delivery_id}]"),
+                            state: "sent".into(),
+                            resent: false,
+                            created_ms: 1,
+                            sent_ms: 1,
+                            detail: None,
+                        },
+                        inbox: vec![id],
+                    })
+                    .await
+                    .unwrap();
+                store
+                    .host(HostWrite::Resolve {
+                        id: delivery_id.into(),
+                        state: "in_doubt".into(),
+                        detail: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+        let exact = |inbox_id, delivery_id: &str| Settlement::Exact {
+            inbox_id,
+            delivery_id: delivery_id.into(),
+        };
+
+        mark_in_doubt("first").await;
+        let list = mailbox.list().await.unwrap();
+        let (listed, _) = list.first().unwrap();
+        assert_eq!(listed.inbox_id, id);
+        assert_eq!(listed.delivery_id.as_deref(), Some("first"));
+        mailbox.settle(exact(id, "first"), false).await.unwrap();
+        assert_eq!(mailbox.receipt(None, id).await.state, ReceiptState::Waiting);
+        assert!(mailbox.settle(exact(id, "first"), false).await.is_err());
+
+        mark_in_doubt("second").await;
+        for (owner, inbox_id, delivery_id) in [
+            (&mailbox, id, "first"),
+            (&mailbox, i64::MAX, "second"),
+            (&other, id, "second"),
+        ] {
+            assert!(
+                owner
+                    .settle(exact(inbox_id, delivery_id), true)
+                    .await
+                    .is_err()
+            );
+            let still_open = mailbox.receipt(None, id).await;
+            assert_eq!(still_open.state, ReceiptState::InDoubt);
+            assert_eq!(still_open.delivery_id.as_deref(), Some("second"));
+        }
+        mailbox.settle(exact(id, "second"), true).await.unwrap();
+        assert!(mailbox.settle(exact(id, "second"), false).await.is_err());
+        assert_eq!(
+            mailbox.receipt(None, id).await.state,
+            ReceiptState::Delivered
         );
     }
 

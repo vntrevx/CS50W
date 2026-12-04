@@ -10,7 +10,15 @@ async fn embedded_follow_requires_pairing_and_stops_at_disconnect() -> TestResul
         let (cancelled, open) = oneshot::channel::<()>();
         let admitted = calls.try_send((id, params, cancelled)).is_ok();
         Box::pin(async move {
-            let line = json!({"v": VERSION, "id": id, "item": {"phase": "not_started"}});
+            let line = json!({"v": VERSION, "id": id, "item": {
+                "status": {"phase": "live", "session": {
+                    "handle": "lead", "status": "blocked", "last_event": 7
+                }},
+                "page": {"events": [[7, {"kind": "dialog_opened", "dialog": {
+                    "id": "omp-form", "kind": "form", "title": "private form",
+                    "html": "<form>private contents</form>"
+                }}]], "missed": false}
+            }});
             if admitted && out.send(line.to_string()).await.is_ok() {
                 let _open = open;
                 std::future::pending::<()>().await;
@@ -46,7 +54,12 @@ async fn embedded_follow_requires_pairing_and_stops_at_disconnect() -> TestResul
         HubResponse::decode(&next_text(&mut paired).await?)?,
         HubResponse {
             id: 42,
-            reply: Reply::Item(json!({"phase": "not_started"})),
+            reply: Reply::Item(json!({
+                "status": {"phase": "live", "session": {
+                    "handle": "lead", "status": "blocked", "last_event": 7
+                }},
+                "page": {"events": [[7, {"kind": "dialog_opened"}]], "missed": false}
+            })),
         },
     );
     let (id, params, mut cancelled) = seen.try_recv()?;

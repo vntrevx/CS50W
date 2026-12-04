@@ -30,6 +30,12 @@ pub(crate) enum CoordWrite {
         kind: String,
         id: String,
     },
+    /// A pending lane launch can only disappear at the revision that was inspected, before any
+    /// lane record owns the key.
+    CancelQueued {
+        id: String,
+        expect: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +82,14 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &CoordWrite, now: i64) -> rusqlite:
             )?;
             Ok(CoordDone::Done)
         }
+        CoordWrite::CancelQueued { id, expect } => {
+            let removed = tx.execute(
+                "DELETE FROM coord WHERE kind = 'queued' AND id = ?1 AND version = ?2 \
+                 AND NOT EXISTS (SELECT 1 FROM lanes WHERE key = ?1)",
+                params![id, expect],
+            )?;
+            Ok(if removed == 1 { CoordDone::Done } else { CoordDone::Moved })
+        }
     }
 }
 
@@ -95,6 +109,18 @@ impl Reads {
                 },
             )
             .optional()
+    }
+
+    /// The queued tasks not already represented by a launched lane. The (kind,id) primary key
+    /// serves both the cursor and the order; never materialize the entire queue for one page.
+    pub(crate) fn web_queue_page(&self, after: &str, limit: u32) -> rusqlite::Result<Vec<Doc>> {
+        self.0.prepare_cached(
+            "SELECT id, version, at_ms, doc FROM coord q WHERE kind = 'queued' AND id > ?1
+             AND CASE WHEN json_valid(doc) THEN json_extract(doc, '$.state') IS NOT 'started' ELSE 0 END
+             AND NOT EXISTS (SELECT 1 FROM lanes WHERE key = q.id) ORDER BY id LIMIT ?2"
+        )?.query_map(params![after, limit], |r| {
+            Ok(Doc { id: r.get(0)?, version: r.get(1)?, at_ms: r.get(2)?, body: r.get(3)? })
+        })?.collect()
     }
 
     /// Every document of a kind, by id.

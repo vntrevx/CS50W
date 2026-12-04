@@ -39,13 +39,18 @@ default = ["anthropic/claude-sonnet-4-5", "openai/gpt-5"]
 [web]
 home = true                             # the "@home" destination is the web inbox's home room
 remote_approvals = true                 # answer OMP's permission requests in the web inbox (only you)
-form_default_after = "3m"               # a question with one recommended choice takes it after this
+form_auto_answer = false                # opt in only for supported, ordinary color or theme questions
+form_default_after = "3m"               # delay before taking an eligible recommendation when opted in
 
 # Lanes: the worker sessions the lead opens.
 [lanes]
 model = "anthropic/claude-sonnet-4-5"
 max = 4
 eval = "ask"                            # as [lead] eval; the lead can never approve a lane's eval run
+
+# Optional aliases for existing local Git checkouts. The web Lane form selects a name, not a path.
+# [lanes.repos]
+# product = "/home/me/src/product"
 
 # Refuse outgoing text that still holds placeholders.
 [outgoing]
