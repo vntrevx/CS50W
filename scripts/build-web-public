@@ -1,0 +1,37 @@
+#!/bin/sh
+# DX keeps old content-hashed assets in its output. Build a fresh publish tree,
+# while Cargo's separate build directory retains reusable compilation artifacts.
+set -eu
+if [ "$#" != 1 ] || [ -z "$1" ]; then
+    echo 'usage: scripts/build-web-public NEW_PUBLIC_DIRECTORY' >&2
+    exit 2
+fi
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+parent=$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd -P)
+name=$(basename -- "$1")
+dest=$parent/$name
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+    echo "refusing to replace existing public directory: $dest" >&2
+    exit 2
+fi
+stage=$(mktemp -d "$parent/.cataly-web-public.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+cd "$root"
+export CARGO_TARGET_DIR="$stage/target"
+export CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-$root/target/web-build}"
+dx build --locked --package app --web --release
+public=$CARGO_TARGET_DIR/dx/app/release/web/public
+if [ ! -f "$public/index.html" ] || [ ! -s "$public/index.html" ]; then
+    echo "DX did not produce a nonempty index.html: $public" >&2
+    exit 1
+fi
+# Keep the final basename for the no-clobber move into the parent directory.
+mkdir -- "$stage/output"
+out=$stage/output/$name
+mv -- "$public" "$out"
+mv -n -- "$out" "$parent/"
+if [ -d "$out" ]; then
+    echo "refusing to replace existing public directory: $dest" >&2
+    exit 2
+fi

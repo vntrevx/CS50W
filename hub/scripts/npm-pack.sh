@@ -39,6 +39,15 @@ done
 stage=$(mktemp -d "${TMPDIR:-/tmp}/cataly-web-npm.XXXXXX") || fail "no temporary folder"
 trap 'rm -rf "$stage"' EXIT INT TERM
 
+# npm writes its tarball outside this directory. Only the manifest, executable and
+# third-party notice vary by target; keep one copy of the common release payload.
+dir="$stage/package"
+mkdir -p "$dir/public"
+tar -xf "$public" -C "$dir/public" || fail "the browser assets could not be unpacked"
+cp "$extension" "$dir/cataly.ts"
+cp "$out/LICENSE" "$out/NOTICE" "$dir/"
+chmod 644 "$dir/cataly.ts" "$dir/LICENSE" "$dir/NOTICE"
+
 seen=""
 for pair in "$@"; do
 	target=${pair%%=*}
@@ -58,18 +67,13 @@ for pair in "$@"; do
 	notices="$out/THIRD-PARTY-NOTICES-$target.txt"
 	[ -f "$notices" ] || fail "$notices is missing"
 
-	dir="$stage/$target"
-	mkdir -p "$dir/public"
 	jq --arg v "$version" --arg t "$target" --arg os "$os" --arg cpu "$cpu" \
 		'.version = $v | .name = ("@vntrevx/cataly-web-" + $t) | .os = [$os] | .cpu = [$cpu]' \
 		"$hub/npm/cataly-web/package.json" >"$dir/package.json" || fail "the package.json of $target could not be written"
 	cp "$binary" "$dir/cataly"
 	chmod 755 "$dir/cataly"
-	cp "$extension" "$dir/cataly.ts"
-	tar -xf "$public" -C "$dir/public" || fail "the browser assets could not be unpacked"
-	cp "$out/LICENSE" "$out/NOTICE" "$dir/"
 	cp "$notices" "$dir/THIRD-PARTY-NOTICES.txt"
-	chmod 644 "$dir/cataly.ts" "$dir/LICENSE" "$dir/NOTICE" "$dir/THIRD-PARTY-NOTICES.txt"
+	chmod 644 "$dir/THIRD-PARTY-NOTICES.txt"
 	packed=$(npm pack --silent --pack-destination "$stage" "$dir") || fail "npm pack of $target failed"
 	mv "$stage/$packed" "$out/cataly-web-$target-$version.tgz"
 done

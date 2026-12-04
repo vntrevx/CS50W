@@ -1,45 +1,79 @@
 #!/bin/sh
-# DX keeps old content-hashed assets in its output. Build a fresh publish tree,
-# while Cargo's separate build directory retains reusable compilation artifacts.
 set -eu
-if [ "$#" != 1 ] || [ -z "$1" ]; then
-    echo 'usage: scripts/build-web-release NEW_RELEASE_DIRECTORY' >&2
+usage() {
+    echo 'usage: scripts/build-web-release [--public EXISTING_PUBLIC_DIRECTORY] NEW_RELEASE_DIRECTORY' >&2
     exit 2
+}
+
+public=
+if [ "${1:-}" = --public ]; then
+    if [ "$#" != 3 ] || [ -z "$2" ]; then
+        usage
+    fi
+    # Rust's option_env! treats even an empty configured key as present.
+    if [ "${CATALY_RELEASE_KEY+x}" = x ]; then
+        echo 'a signed release must build its own public directory' >&2
+        exit 2
+    fi
+    public=$(CDPATH='' cd -- "$2" && pwd -P)
+    if [ ! -f "$public/index.html" ] || [ ! -s "$public/index.html" ]; then
+        echo "not a public directory with a nonempty index.html: $public" >&2
+        exit 2
+    fi
+    shift 2
+fi
+if [ "$#" != 1 ] || [ -z "$1" ]; then
+    usage
 fi
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-parent=$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd)
-dest=$parent/$(basename -- "$1")
+parent=$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd -P)
+name=$(basename -- "$1")
+dest=$parent/$name
 if [ -e "$dest" ] || [ -L "$dest" ]; then
     echo "refusing to replace existing release: $dest" >&2
     exit 2
 fi
-stage=$(mktemp -d "$parent/.cataly-web.XXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
-trap 'exit 1' HUP INT TERM
+if [ -n "$public" ]; then
+    case "$parent/" in
+        "${public%/}/"*)
+            echo "refusing to build a release inside its input public directory: $public" >&2
+            exit 2
+            ;;
+    esac
+fi
 cd "$root"
 # Only stamp a signed build with a commit we can actually identify. Local
 # source archives need neither a signing key nor a Git checkout.
-if [ -n "${CATALY_RELEASE_KEY:-}" ]; then
-    if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
+if [ "${CATALY_RELEASE_KEY+x}" = x ]; then
+    dirty=$(git status --porcelain --untracked-files=normal)
+    if [ -n "$dirty" ]; then
         echo 'a signed release must be built from a clean working tree' >&2
         exit 1
     fi
     CATALY_COMMIT=$(git rev-parse --verify HEAD)
     export CATALY_COMMIT
 fi
-export CARGO_TARGET_DIR="$stage/target"
-export CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-$root/target/web-build}"
-dx build --locked --package app --web --release
-test -s "$CARGO_TARGET_DIR/dx/app/release/web/public/index.html"
-web_public="$CARGO_TARGET_DIR/dx/app/release/web/public"
+stage=$(mktemp -d "$parent/.cataly-web.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+# Keep the final basename for the no-clobber move into the parent directory.
+out=$stage/output/$name
+mkdir -p -- "$out"
+if [ -n "$public" ]; then
+    cp -Rp -- "$public" "$out/public"
+else
+    "$root/scripts/build-web-public" "$out/public"
+fi
 export CARGO_TARGET_DIR="${CATALY_NATIVE_TARGET_DIR:-$root/integrated/target}"
 unset CARGO_BUILD_BUILD_DIR
 cargo build --locked --manifest-path integrated/Cargo.toml --release --bin cataly-web
-"$CARGO_TARGET_DIR/release/cataly-web" extension >"$stage/cataly.ts"
-test -s "$stage/cataly.ts"
-mkdir -- "$dest"
-mv -- "$web_public" "$dest/public"
-install -m 755 "$CARGO_TARGET_DIR/release/cataly-web" "$dest/cataly-web"
-ln -s cataly-web "$dest/cataly"
-mv -- "$stage/cataly.ts" "$dest/cataly.ts"
-install -m 644 hub/LICENSE hub/NOTICE "$dest/"
+"$CARGO_TARGET_DIR/release/cataly-web" extension >"$out/cataly.ts"
+test -s "$out/cataly.ts"
+install -m 755 "$CARGO_TARGET_DIR/release/cataly-web" "$out/cataly-web"
+ln -s cataly-web "$out/cataly"
+install -m 644 hub/LICENSE hub/NOTICE "$out/"
+mv -n -- "$out" "$parent/"
+if [ -d "$out" ]; then
+    echo "refusing to replace existing release: $dest" >&2
+    exit 2
+fi

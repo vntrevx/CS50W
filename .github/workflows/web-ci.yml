@@ -8,49 +8,20 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
-  web:
-    name: Web / ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            arch: X64
-            bindgen_target: x86_64-unknown-linux-musl
-            dx_sha256: 4363e4ed2a3f1eb7f4d38d2d59aed59ce43271c44c16b425e92c89a64761fbe7
-            bindgen_sha256: 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f
-            binaryen_target: x86_64-linux
-            binaryen_sha256: c8ebe5d00c978601086bcad33b2c80fcfe33d6a8b87b754ba4ea86a9a16cc316
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            arch: ARM64
-            bindgen_target: aarch64-unknown-linux-gnu
-            dx_sha256: 8f1a17d3218700ffbe15e6540d936a178b2556fc801121a31082e3ba4ab9ef55
-            bindgen_sha256: cc8dd8e90aa9111758168d30c63a14b7f0276997d9d60d3e160a1fb5e7d3b919
-            binaryen_target: aarch64-linux
-            binaryen_sha256: 1589778bcedde5ba5ed6b7107f902c4ec6bc4c94147daa79157d778ca08300a2
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            arch: X64
-            bindgen_target: x86_64-apple-darwin
-            dx_sha256: e3edbba285fa23a834aa7ceb558c9d8088cb3fbdcb48fb8c619532ed4d91cab7
-            bindgen_sha256: eb209c115b7cb95832423c1aa3f4d06d6c53f63ef74fc4b6fb79ef0b2eea5f10
-            binaryen_target: x86_64-macos
-            binaryen_sha256: c814a6aa734f652867de080cf092830de476f2ee2714b3998b14dea7859f3bd7
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            arch: ARM64
-            bindgen_target: aarch64-apple-darwin
-            dx_sha256: 342c92bc33dca60dadd725ed5e249923f049ae2e1e50b7477f4968d56695b425
-            bindgen_sha256: b90ddb9357f584b1af897d58ad77e4cce2b48fc17e2a967bc249a87f72809444
-            binaryen_target: arm64-macos
-            binaryen_sha256: 5b53afbf6b71b3f41e5c896855b41f9f0bcda8d3666e8703d8bd1f65a9b4f767
-    env:
-      CARGO_INCREMENTAL: "0"
+  public:
+    name: Build browser assets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     defaults:
       run:
         shell: bash
@@ -59,43 +30,20 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify native build prerequisites
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-          EXPECTED_TARGET: ${{ matrix.target }}
-        run: |
-          [[ "$RUNNER_ARCH" == "$EXPECTED_ARCH" ]]
-          # rustup resolves the pinned channel and components from rust-toolchain.toml.
-          rustup show
-          rustup target add wasm32-unknown-unknown
-          rustc -vV | tee "$RUNNER_TEMP/rustc-version"
-          grep -Fx "host: $EXPECTED_TARGET" "$RUNNER_TEMP/rustc-version"
-          cc --version
-          cmake --version
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            # The system openssl is LibreSSL, not the installer's OpenSSL 3.
-            openssl_bin="$(brew --prefix openssl@3)/bin"
-            if [[ ! -x "$openssl_bin/openssl" ]]; then
-              HOMEBREW_NO_AUTO_UPDATE=1 brew install openssl@3
-            fi
-            export PATH="$openssl_bin:$PATH"
-            echo "$openssl_bin" >> "$GITHUB_PATH"
-          fi
-          [[ "$(openssl version)" == "OpenSSL 3."* ]]
-
       - name: Install checksum-pinned web build tools
         env:
           DX_VERSION: 0.7.10
-          DX_TARGET: ${{ matrix.target }}
-          DX_SHA256: ${{ matrix.dx_sha256 }}
-          # Must match the version locked for the browser crate in Cargo.lock.
+          DX_TARGET: x86_64-unknown-linux-gnu
+          DX_SHA256: 4363e4ed2a3f1eb7f4d38d2d59aed59ce43271c44c16b425e92c89a64761fbe7
           BINDGEN_VERSION: 0.2.130
-          BINDGEN_TARGET: ${{ matrix.bindgen_target }}
-          BINDGEN_SHA256: ${{ matrix.bindgen_sha256 }}
-          # DX 0.7.10 downloads wasm-opt from this release on the supported hosts.
+          BINDGEN_TARGET: x86_64-unknown-linux-musl
+          BINDGEN_SHA256: 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f
           BINARYEN_VERSION: "127"
-          BINARYEN_TARGET: ${{ matrix.binaryen_target }}
-          BINARYEN_SHA256: ${{ matrix.binaryen_sha256 }}
+          BINARYEN_TARGET: x86_64-linux
+          BINARYEN_SHA256: c8ebe5d00c978601086bcad33b2c80fcfe33d6a8b87b754ba4ea86a9a16cc316
+          # Dioxus CLI 0.7.10 also requires this executable with NO_DOWNLOADS.
+          ESBUILD_VERSION: 0.27.3
+          ESBUILD_SHA256: 066e20cdb882994160e18524a552b97e03648eb9aa0c7cdf5680a6493be65ab2
         run: |
           tools="$RUNNER_TEMP/cataly-tools"
           mkdir -p "$tools"
@@ -116,20 +64,88 @@ jobs:
           download "https://github.com/WebAssembly/binaryen/releases/download/version_$BINARYEN_VERSION/$binaryen-$BINARYEN_TARGET.tar.gz" \
             "$BINARYEN_SHA256" "$tools/binaryen.tar.gz"
           tar -xzf "$tools/binaryen.tar.gz" -C "$tools" "$binaryen/bin/wasm-opt" "$binaryen/lib"
-          rm "$tools"/{dx,bindgen,binaryen}.tar.gz
+          download "https://registry.npmjs.org/@esbuild/linux-x64/-/linux-x64-$ESBUILD_VERSION.tgz" \
+            "$ESBUILD_SHA256" "$tools/esbuild.tar.gz"
+          tar -xzf "$tools/esbuild.tar.gz" -C "$tools" --strip-components 2 package/bin/esbuild
+          [[ $("$tools/esbuild" --version) == "$ESBUILD_VERSION" ]]
+          rm "$tools"/{dx,bindgen,binaryen,esbuild}.tar.gz
           "$tools/dx" --version
           [[ $("$tools/wasm-bindgen" --version) == "wasm-bindgen $BINDGEN_VERSION" ]]
           "$tools/$binaryen/bin/wasm-opt" --version
           echo "$tools/$binaryen/bin" >> "$GITHUB_PATH"
           echo "$tools" >> "$GITHUB_PATH"
 
-      - name: Build the native executable and workspace WebAssembly bundle
+      - name: Build the portable workspace once
         env:
-          # Use the pinned tools above rather than DX's automatic downloads.
           NO_DOWNLOADS: "1"
+        run: scripts/build-web-public "$RUNNER_TEMP/public"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: public-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/public
+          if-no-files-found: error
+          retention-days: 1
+
+  web:
+    name: Web / ${{ matrix.target }}
+    needs: public
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      # audiopus_sys vendors Opus with cmake_minimum_required(3.1).
+      # CMake 4 on macOS requires projects to select at least 3.5 policies.
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, arch: X64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, arch: ARM64 }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin, arch: X64 }
+          - { runner: macos-15, target: aarch64-apple-darwin, arch: ARM64 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Verify native build prerequisites
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          [[ "$RUNNER_ARCH" == "$EXPECTED_ARCH" ]]
+          # rustup resolves the pinned channel and components from rust-toolchain.toml.
+          rustup show
+          rustc -vV | tee "$RUNNER_TEMP/rustc-version"
+          grep -Fx "host: $EXPECTED_TARGET" "$RUNNER_TEMP/rustc-version"
+          cc --version
+          cmake --version
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # The system openssl is LibreSSL, not the installer's OpenSSL 3.
+            openssl_bin="$(brew --prefix openssl@3)/bin"
+            if [[ ! -x "$openssl_bin/openssl" ]]; then
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install openssl@3
+            fi
+            export PATH="$openssl_bin:$PATH"
+            echo "$openssl_bin" >> "$GITHUB_PATH"
+          fi
+          [[ "$(openssl version)" == "OpenSSL 3."* ]]
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.public.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/public
+
+      - name: Build the native executable and assemble the bundle
         run: |
           env -u CATALY_RELEASE_KEY -u RELEASE_KEY -u CATALY_COMMIT \
-            scripts/build-web-release "$RUNNER_TEMP/cataly-web-bundle"
+            scripts/build-web-release --public "$RUNNER_TEMP/public" "$RUNNER_TEMP/cataly-web-bundle"
 
       - name: Smoke the actual bundle with disposable configuration
         run: bash scripts/ci-smoke-web-bundle "$RUNNER_TEMP/cataly-web-bundle"
