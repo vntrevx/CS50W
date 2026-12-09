@@ -14,12 +14,14 @@ mod events;
 mod lanes;
 mod operations;
 mod recovery;
+mod sessions;
 
 pub(crate) struct View {
     rooms: HtmlElement,
     room_form: HtmlElement,
     room_name: HtmlInputElement,
     room_title: HtmlElement,
+    sessions: sessions::SessionView,
     older: HtmlButtonElement,
     pub(crate) transcript: Element,
     root: HtmlElement,
@@ -138,6 +140,7 @@ struct State {
     status: Option<Status>,
     model: Option<String>,
     notice: Option<String>,
+    hint: Option<&'static str>,
     /// The room list and title last drawn: generation of the board's rooms and view.
     drawn: Option<(u64, u64)>,
     older: Option<bool>,
@@ -150,6 +153,7 @@ impl View {
             room_form: node(document, "room-new")?,
             room_name: node(document, "room-name")?,
             room_title: node(document, "room-title")?,
+            sessions: sessions::SessionView::new(document)?,
             older: node(document, "older")?,
             transcript: node(document, "transcript")?,
             root: node(document, "workspace")?,
@@ -196,6 +200,7 @@ impl View {
         self.recovery.render(workspace);
         self.lanes.render(workspace);
         self.ops.render(workspace);
+        self.sessions.render(workspace, &self.room_title);
         self.calls.connection(workspace.paired, workspace.connection);
         let mut state = self.state.borrow_mut();
         let status = Status {
@@ -214,19 +219,29 @@ impl View {
         }
         self.composer.render(
             &workspace.board.room,
-            status.can_send(),
+            status.can_send() && workspace.sessions.can_send(&workspace.board.room),
             (workspace.submitted, workspace.finished),
         );
         if prev != Some(status) {
             self.first_run.set_hidden(status.connection != Connection::Connected
                 || !matches!(status.lead, LeadState::Stopped | LeadState::Unavailable));
         }
-        if prev.is_none_or(|prev| prev.hint() != status.hint()) {
-            self.hint.set_text_content(Some(status.hint()));
+        let preview = workspace.sessions.selected.is_some() && !workspace.sessions.selected_is_active();
+        let hint = if status.connection == Connection::Connected && workspace.sessions.changing.is_some() {
+            "세션 요청이 끝난 뒤 메시지를 보낼 수 있어요."
+        } else if status.connection == Connection::Connected && preview {
+            "이 OMP 세션에 메시지를 보내려면 먼저 세션을 열어 주세요."
+        } else {
+            status.hint()
+        };
+        if state.hint != Some(hint) {
+            self.hint.set_text_content(Some(hint));
+            state.hint = Some(hint);
         }
         state.status = Some(status);
-        if state.model != workspace.model {
-            match &workspace.model {
+        let model = if preview { None } else { workspace.model.as_ref() };
+        if state.model.as_ref() != model {
+            match model {
                 Some(model) => {
                     self.model.set_text_content(Some(&format!("모델: {model}")));
                     if state.model.is_none() {
@@ -238,7 +253,7 @@ impl View {
                     self.model.set_text_content(None);
                 }
             }
-            state.model.clone_from(&workspace.model);
+            state.model = model.cloned();
         }
         let notice_moved = prev.is_none_or(|prev| prev.notice_at() != status.notice_at());
         if notice_moved || state.notice != workspace.notice {
@@ -290,12 +305,15 @@ impl View {
     /// shown room is marked with `aria-current`.
     fn render_rooms(&self, workspace: &Workspace) {
         let board = &workspace.board;
-        let title = board
-            .room_entry(&board.room)
-            .and_then(|r| r.title.clone())
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| room_label(&board.room));
-        self.room_title.set_text_content(Some(&title));
+        let actual = workspace.sessions.selected.is_some();
+        if !actual {
+            let title = board
+                .room_entry(&board.room)
+                .and_then(|r| r.title.clone())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| room_label(&board.room));
+            self.room_title.set_text_content(Some(&title));
+        }
         let Some(document) = self.rooms.owner_document() else {
             return;
         };
@@ -303,6 +321,7 @@ impl View {
         let mut listed: Vec<(&str, String, u32)> = board
             .rooms
             .iter()
+            .filter(|r| !crate::sessions::is_session_room(&r.room))
             .filter(|r| !r.archived || r.room == board.room)
             .map(|r| {
                 let label = r
@@ -313,8 +332,9 @@ impl View {
                 (r.room.as_str(), label, r.unread)
             })
             .collect();
-        if !listed.iter().any(|(room, ..)| *room == board.room) {
-            listed.insert(0, (board.room.as_str(), room_label(&board.room), 0));
+        let room = if actual { crate::ops::HOME } else { board.room.as_str() };
+        if !listed.iter().any(|(listed, ..)| *listed == room) {
+            listed.insert(0, (room, room_label(room), 0));
         }
         for (room, label, unread) in listed {
             let Ok(item) = document.create_element("li") else {

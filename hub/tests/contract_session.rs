@@ -24,6 +24,8 @@ mod support;
 
 #[path = "contract_session/web.rs"]
 mod web;
+#[path = "contract_session/sidebar.rs"]
+mod sidebar;
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};

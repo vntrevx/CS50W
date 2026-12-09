@@ -24,6 +24,11 @@ pub(crate) mod method {
     pub(crate) const WEB_SEND: &str = "web.send";
     pub(crate) const WEB_POSTS: &str = "web.posts";
     pub(crate) const WEB_ROOMS: &str = "web.rooms";
+    pub(crate) const WEB_SESSIONS: &str = "web.sessions";
+    pub(crate) const WEB_SESSION_HISTORY: &str = "web.session.history";
+    pub(crate) const WEB_SESSION_CREATE: &str = "web.session.create";
+    pub(crate) const WEB_SESSION_OPEN: &str = "web.session.open";
+    pub(crate) const WEB_SESSION_REMOVE: &str = "web.session.remove";
     pub(crate) const WEB_READ: &str = "web.read";
     pub(crate) const WEB_FILE: &str = "web.file";
     pub(crate) const WEB_ANSWER: &str = "web.answer";

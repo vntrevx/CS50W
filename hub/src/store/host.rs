@@ -208,6 +208,11 @@ pub(crate) enum HostWrite {
     Session(SessionUpdate),
     /// Validated lead binding and anchor advancement in one commit.
     BindLead(SessionUpdate),
+    /// A sidebar binding also records that restart must restore the journal's model and location.
+    BindExactLead {
+        update: SessionUpdate,
+        expected: Option<String>,
+    },
     /// A new/fork/branch identity of the current lead, without creating another launch attempt.
     ContinueLead(SessionUpdate),
     LeadIntent(anchor::Intent),
@@ -358,6 +363,9 @@ pub(super) fn write(
         HostWrite::Record(row) => record(tx, row),
         HostWrite::Session(u) => update(tx, u, now),
         HostWrite::BindLead(u) => anchor::bound(tx, u, now),
+        HostWrite::BindExactLead { update, expected } => {
+            anchor::bound_exact(tx, update, expected.as_deref(), now)
+        }
         HostWrite::ContinueLead(u) => anchor::continued(tx, u, now),
         HostWrite::LeadIntent(i) => anchor::intent(tx, *i),
         HostWrite::Episode(change) => episode::write(tx, change, now),

@@ -12,6 +12,7 @@ pub(crate) struct Selection {
     pub(crate) intent: String,
     pub(crate) hold: Option<String>,
     pub(crate) provenance: Option<String>,
+    pub(crate) exact: bool,
 }
 
 /// The opening of the hold 0011/0013 put on an anchored session ID recorded with more than one
@@ -78,6 +79,34 @@ pub(super) fn bound(
     tx.execute(
         "UPDATE startup_episodes SET state = 'bound', next_ms = NULL WHERE target = 'lead'",
         [],
+    )?;
+    Ok(done)
+}
+
+pub(super) fn bound_exact(
+    tx: &Transaction<'_>,
+    update: &SessionUpdate,
+    expected: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<HostDone> {
+    let current: Option<String> = tx.query_row(
+        "SELECT b.session_id FROM lead_anchor a LEFT JOIN lead_bindings b ON b.handle = a.handle \
+         WHERE a.singleton = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    if current.as_deref() != expected {
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+            std::io::Error::other("the active OMP session changed before binding"),
+        )));
+    }
+    let done = bound(tx, update, now)?;
+    // Exactness belongs to this launch, not to the displayed provenance, and survives a native
+    // continuation on the same handle.
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES ('lead_exact_handle', ?1), ('lead_restart_hold', '') \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [&update.handle],
     )?;
     Ok(done)
 }
@@ -189,7 +218,7 @@ impl Reads {
                 }
             }
         };
-        let provenance = match &handle {
+        let provenance: Option<String> = match &handle {
             Some(handle) => self
                 .0
                 .query_row(
@@ -200,7 +229,7 @@ impl Reads {
                 .optional()?,
             None => None,
         };
-        let row = match handle {
+        let row = match &handle {
             None => None,
             Some(handle) => self
                 .0
@@ -225,6 +254,7 @@ impl Reads {
             "SELECT EXISTS(SELECT 1 FROM lead_bindings) OR EXISTS(SELECT 1 FROM sessions WHERE role = 'lead' AND session_id IS NOT NULL)",
             [], |r| r.get(0),
         )?;
+        let exact = handle.is_some() && self.meta("lead_exact_handle")?.as_ref() == handle.as_ref();
         Ok(Selection {
             row,
             ever_started,
@@ -232,7 +262,77 @@ impl Reads {
             intent,
             hold,
             provenance,
+            exact,
         })
+    }
+
+    pub(crate) fn has_lead_binding(&self, id: &str) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM lead_bindings WHERE session_id = ?1)",
+            [id],
+            |row| row.get(0),
+        )
+    }
+
+    /// One snapshot covers a web post before scan, a relay entry in transit to the Lead, and any
+    /// request still waiting for confirmation or its answer. Quiet notices do not bind a turn.
+    ///
+    /// Backlog an `omp-<id>` session room already binds to one conversation is not counted: the
+    /// inbox, the relay queue and the hand-off record all refuse to hand it to another session, so
+    /// it cannot follow the switch, and waiting on it would refuse the owner the switch back that
+    /// drains it.
+    pub(crate) fn lead_switch_pending(&self) -> rusqlite::Result<bool> {
+        if self.unbound_relay_backlog()? {
+            return Ok(true);
+        }
+        if self.pending_owner_message()? {
+            return Ok(true);
+        }
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM inbox WHERE target = 'lead' AND state IN ('sent', 'in_doubt')) \
+                OR EXISTS (SELECT 1 FROM deliveries WHERE target = 'lead' AND state IN ('sent', 'in_doubt')) \
+                OR EXISTS (SELECT 1 FROM questions WHERE state = 'open') \
+                OR EXISTS (SELECT 1 FROM lanes WHERE state <> 'closed')",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    /// A web post not scanned yet, a queued arrival or an open hand-off of an ordinary room.
+    fn unbound_relay_backlog(&self) -> rusqlite::Result<bool> {
+        let mut stmt = self.0.prepare(
+            "SELECT room FROM web_posts WHERE kind = 'owner' AND mark IS NULL \
+             UNION SELECT room FROM arrival_queue \
+             UNION SELECT room FROM handoffs WHERE target = 'lead' AND \
+                 (answer = 'posting' OR (answer = 'waiting' AND state IN ('handed', 'delivered')))",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if crate::host::inbox::session_room(&row.get::<_, String>(0)?).is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// An owner message still waiting for the lead that no session room binds to one conversation.
+    fn pending_owner_message(&self) -> rusqlite::Result<bool> {
+        let mut stmt = self.0.prepare(
+            "SELECT sender, owner, text FROM inbox WHERE target = 'lead' AND state = 'pending' \
+             AND (urgent OR owner)",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let sender = row.get::<_, String>(0)?;
+            let owner = row.get::<_, bool>(1)?;
+            let text = row.get::<_, String>(2)?;
+            // Exactly the inbox's own binding rule: another sender's leading tag is not identity,
+            // so such a row can still reach whichever session is current and must hold the switch.
+            if crate::host::inbox::bound_session(&sender, owner, &text).is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Current/pinned bindings, any lane record and the episode containing an attempt retain it.

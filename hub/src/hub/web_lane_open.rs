@@ -86,6 +86,11 @@ fn validate(p: &Open) -> Result<(), Failure> {
 pub(super) async fn call(hub: &Hub, raw: Value) -> Result<Value, Failure> {
     let p: Open = params(raw)?;
     validate(&p)?;
+    hub.lead.with_web_send(&p.room, async || open_from_post(hub, &p).await)
+        .await.map_err(|why| failure(code::REFUSED, why))?
+}
+
+async fn open_from_post(hub: &Hub, p: &Open) -> Result<Value, Failure> {
     let post = p.post;
     if hub
         .store
@@ -101,7 +106,7 @@ pub(super) async fn call(hub: &Hub, raw: Value) -> Result<Value, Failure> {
     }
     // Hash the complete user intent, not current config or HEAD. The same request can be retried
     // after a reconnect, hub restart, or configuration/checkout change without doing more work.
-    let wire = serde_json::to_vec(&p).map_err(|e| failure(code::INTERNAL, e.to_string()))?;
+    let wire = serde_json::to_vec(p).map_err(|e| failure(code::INTERNAL, e.to_string()))?;
     let digest = crate::config::sha256_hex(&wire);
     let request_id = format!("\0web.lane.open:{}", p.request_id);
     if let Some(reply) = earlier(hub, &request_id, &digest).await? {
@@ -145,7 +150,7 @@ pub(super) async fn call(hub: &Hub, raw: Value) -> Result<Value, Failure> {
     }
 
     let source = format!("web:{}/{}", p.room, p.post);
-    let result = start(hub, &p, &cwd, worktree.as_ref(), &source).await;
+    let result = start(hub, p, &cwd, worktree.as_ref(), &source).await;
     let stored =
         serde_json::to_string(&result).map_err(|e| failure(code::INTERNAL, e.to_string()))?;
     hub.store

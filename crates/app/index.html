@@ -11,6 +11,17 @@
     <div class="shell">
       <aside class="rail" aria-label="작업공간">
         <div class="brand"><span class="mark" aria-hidden="true">C</span><span>Cataly</span></div>
+        <section class="session-rail" id="sessions-panel" aria-labelledby="sessions-label" hidden>
+          <h2 class="workspace-label" id="sessions-label">OMP 세션</h2>
+          <div class="session-actions">
+            <button class="action secondary" id="session-create" type="button" aria-disabled="true">새 세션</button>
+            <button class="action secondary" id="session-refresh" type="button" aria-disabled="true">목록 새로고침</button>
+          </div>
+          <p class="session-status" id="sessions-status" role="status"></p>
+          <p class="session-status" id="sessions-notice" role="status"></p>
+          <ul class="rooms session-list" id="sessions-list" aria-labelledby="sessions-label"></ul>
+          <button class="action secondary" id="session-more" type="button" aria-disabled="true" hidden>이전 세션 더 보기</button>
+        </section>
         <p class="workspace-label" id="rooms-label">대화방</p>
         <ul class="rooms" id="rooms" aria-labelledby="rooms-label"></ul>
         <form class="room-new" id="room-new">
@@ -38,6 +49,18 @@
           <h1 class="visually-hidden">Lead 대화</h1>
           <ol class="content transcript" id="transcript" role="list" aria-label="대화 메시지" aria-live="polite"></ol>
           <div class="content older-row"><button class="action secondary" id="older" type="button" hidden>이전 메시지 보기</button></div>
+          <section class="content session-view" id="session-view" aria-labelledby="session-history-label" hidden>
+            <header class="session-history-header">
+              <h1 id="session-history-label">OMP 대화 기록</h1>
+              <div class="session-actions">
+                <button class="action secondary" id="session-resume" type="button" hidden>이 세션에서 계속</button>
+                <button class="action secondary" id="session-history-refresh" type="button" aria-disabled="true">기록 새로고침</button>
+              </div>
+            </header>
+            <p class="session-status" id="session-context" role="status"></p>
+            <p class="session-status" id="session-history-status" role="status"></p>
+            <ol class="transcript" id="session-history" role="list" aria-label="OMP 메시지" aria-live="polite"></ol>
+          </section>
           <div class="content empty" id="empty">
             <p class="hero-label">Cataly 작업공간</p>
             <h1 class="hero-title">무엇을 함께 할까요?</h1>
@@ -87,6 +110,23 @@
             <p class="help" id="send-help" role="status"><span id="hint"></span><span class="model-label" id="model"></span></p>
           </div>
         </footer>
+        <dialog class="approvals-dialog session-dialog" id="session-manage" aria-labelledby="session-manage-title" aria-describedby="session-manage-target session-manage-identity session-manage-description">
+          <header class="approvals-header">
+            <h2 id="session-manage-title">OMP 세션 관리</h2>
+          </header>
+          <div class="approvals-body">
+            <p class="session-target" id="session-manage-target"></p>
+            <p class="session-status" id="session-manage-identity"></p>
+            <p id="session-manage-description" aria-live="polite"></p>
+            <p class="session-status" id="session-manage-status" role="status"></p>
+            <div class="session-actions">
+              <button class="action secondary" id="session-cancel" type="button" autofocus>취소</button>
+              <button class="action secondary" id="session-hide" type="button">목록에서 숨기기</button>
+              <button class="action secondary session-danger" id="session-delete" type="button">영구 삭제…</button>
+              <button class="action secondary session-danger" id="session-confirm-delete" type="button" hidden>영구 삭제 확인</button>
+            </div>
+          </div>
+        </dialog>
         <dialog class="approvals-dialog" id="recovery" aria-labelledby="recovery-title">
           <header class="approvals-header">
             <h2 id="recovery-title">전달 복구</h2>

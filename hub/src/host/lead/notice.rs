@@ -595,8 +595,9 @@ mod tests {
     }
 
     /// The hold-reason producers' code, without their tests.
-    const PRODUCERS: [&str; 9] = [
+    const PRODUCERS: [&str; 10] = [
         include_str!("../lead.rs"),
+        include_str!("sidebar.rs"),
         include_str!("sleep.rs"),
         include_str!("startup.rs"),
         include_str!("../../store/host/anchor.rs"),

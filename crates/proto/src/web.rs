@@ -49,6 +49,12 @@ pub const JOB_DISABLE: &str = "job.disable";
 pub const WEB_SEND: &str = "web.send";
 pub const WEB_POSTS: &str = "web.posts";
 pub const WEB_ROOMS: &str = "web.rooms";
+/// Actual OMP conversations. These take opaque session IDs, never filesystem paths.
+pub const WEB_SESSIONS: &str = "web.sessions";
+pub const WEB_SESSION_HISTORY: &str = "web.session.history";
+pub const WEB_SESSION_CREATE: &str = "web.session.create";
+pub const WEB_SESSION_OPEN: &str = "web.session.open";
+pub const WEB_SESSION_REMOVE: &str = "web.session.remove";
 pub const WEB_READ: &str = "web.read";
 pub const WEB_FILE: &str = "web.file";
 pub const WEB_ANSWER: &str = "web.answer";
@@ -101,6 +107,8 @@ pub const WEB_ANSWER_TEXT_MAX: usize = 1000;
 /// Longest question ledger ID, in bytes.
 pub const WEB_QUESTION_MAX: usize = 16;
 mod lanes;
+mod sessions;
+pub use sessions::is_omp_session_id;
 
 /// Lane operations; `params.op` selects one of [`LANE_OPS`].
 pub const LANE: &str = "lane";
@@ -135,6 +143,9 @@ pub fn admit(method: &str, params: &Value) -> Result<(), Refusal> {
         STATUS | HEALTH | JOB_LIST | WORKER_LIST | VOICE_STATUS | LEAD_INBOX | LEAD_STATUS
         | LEAD_WATCH | EVENTS_FOLLOW | WEB_ROOMS | WEB_APPROVALS | WEB_FORMS | WEB_STATUS
         | WEB_PANEL | WEB_LIMITS | WEB_LEAD_START => empty(method, params),
+        WEB_SESSIONS | WEB_SESSION_HISTORY | WEB_SESSION_CREATE | WEB_SESSION_OPEN | WEB_SESSION_REMOVE => {
+            sessions::admit(method, params)
+        }
         EVENTS_SINCE => {
             let p: EventsSince = shape(params)?;
             in_range("limit", p.limit, 1, EVENTS_LIMIT_MAX)

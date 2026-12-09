@@ -42,6 +42,7 @@ pub struct Workspace {
     pub(crate) board: Board,
     pub(crate) approvals: Inbox,
     pub(crate) lanes: crate::lane_board::LaneBoard,
+    pub(crate) sessions: crate::sessions::Sessions,
     /// Unsettled requests in this tab; identical retries reuse the original request ID.
     pub(super) pending: Vec<Pending>,
     pub notice: Option<String>,
@@ -73,6 +74,7 @@ impl Workspace {
             board: Board::new(),
             approvals: Inbox::default(),
             lanes: crate::lane_board::LaneBoard::default(),
+            sessions: crate::sessions::Sessions::default(),
             pending: Vec::new(),
             notice: None,
             sending: false,

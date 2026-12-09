@@ -5,6 +5,7 @@ mod upload;
 use super::node;
 use crate::link::Cmd;
 use crate::ops::{Draft, PostRef, SendMessage};
+use crate::sessions::is_session_room;
 use futures_channel::mpsc::Sender;
 use futures_util::future::{AbortHandle, Abortable};
 use std::{cell::RefCell, rc::Rc};
@@ -32,6 +33,7 @@ pub(super) struct Composer {
 #[derive(Default)]
 struct Composition {
     room: String,
+    normal_draft: String,
     enabled: bool,
     files: Vec<SelectedFile>,
     quote: Option<(PostRef, String)>,
@@ -72,6 +74,15 @@ impl Composer {
         if changed_room {
             let discarded = state.quote.is_some() || !state.files.is_empty();
             self.clear_context(&mut state);
+            match (is_session_room(&state.room), is_session_room(room)) {
+                (false, true) => {
+                    state.normal_draft = self.draft.value();
+                    self.draft.set_value("");
+                }
+                (true, false) => self.draft.set_value(&std::mem::take(&mut state.normal_draft)),
+                (true, true) => self.draft.set_value(""),
+                (false, false) => {}
+            }
             room.clone_into(&mut state.room);
             if discarded {
                 state.error = Some("대화방을 바꿔 이전 방의 인용과 첨부를 지웠어요.".into());
@@ -111,6 +122,7 @@ impl Composer {
 
     pub(super) fn forget(&self) {
         let mut state = self.state.borrow_mut();
+        state.normal_draft.clear();
         self.draft.set_value("");
         self.clear_context(&mut state);
         state.enabled = false;

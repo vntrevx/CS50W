@@ -584,6 +584,11 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
     }
 
+    /// The OMP session a web room speaks to ([`inbox::session_room`]); other relays have none.
+    fn session_of(room: &str) -> Option<&str> {
+        inbox::session_room(room).filter(|_| R::NAME == super::web::NAME)
+    }
+
     /// The envelope with the optional context lines (DISC-IN req. 53-58).
     async fn text_for(&self, inbound: &Inbound) -> String {
         let settings = self.config.borrow().context.clone();
@@ -857,6 +862,13 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 return Ok(Step::Held("an earlier hand-off failed".into()));
             }
         }
+        // An OMP session's room speaks to that session only. While another one is current (a
+        // native `/new` or a restart since the room accepted it) the message waits in its queue, so
+        // no other conversation reads it; the inbox fences the write itself the same way.
+        let session = Self::session_of(&row.room);
+        if session.is_some_and(|id| !self.lead_is(id)) {
+            return Ok(Step::Deferred);
+        }
         let mut text = self.spill(inbound, self.text_for(inbound).await);
         self.remember(&inbound.room, &inbound.message, "owner", &inbound.text)
             .await;
@@ -874,7 +886,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         };
         // A thread one open lane names goes to that lane; two claimants hold the room (DISC-IN
         // req. 41-42). Lanes never answer the owner, so no reply is owed for it (OPC-57). A reply
-        // to the lead's own question goes to the lead even there (EVR req. 37).
+        // to the lead's own question goes to the lead even there (EVR req. 37), and an OMP
+        // session's room goes to the lead whatever a lane claims.
         let to_lead = match inbound.reply_to.clone() {
             Some(target) => {
                 let (room, reply) = (row.room.clone(), row.message.clone());
@@ -892,7 +905,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             }
             None => false,
         };
-        let mut route = if to_lead {
+        let mut route = if to_lead || session.is_some() {
             None
         } else {
             self.lanes.route(R::NAME, &row.room).await
@@ -984,6 +997,15 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
         self.finish(&row.room, &row.message, None).await?;
         Ok(Step::Done)
+    }
+
+    /// Whether the lead's session is `id`: the one it runs, or the one it keeps asleep, which a
+    /// message wakes it into.
+    fn lead_is(&self, id: &str) -> bool {
+        self.lead
+            .snapshot()
+            .is_some_and(|s| s.session_id.as_deref() == Some(id))
+            || self.lead.asleep().is_some_and(|a| a.session_id == id)
     }
 
     /// With `[lead] answers = "tool"` the lead's final message is not posted (DISC-OUT req. 21):
@@ -1236,7 +1258,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     }
 
     /// The lead's one notice of an owner message in doubt that no inbox found in doubt, with the
-    /// `text` it would have received, which is kept nowhere else.
+    /// `text` it would have received, which is kept nowhere else. The notice reaches whichever
+    /// session is current, so the text of an OMP session's room stays in that room.
     async fn tell_lead(
         &self,
         room: &str,
@@ -1244,12 +1267,17 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         reason: &str,
         text: &str,
     ) -> Result<(), String> {
+        let read: std::borrow::Cow<'_, str> = if Self::session_of(room).is_some() {
+            " Its text stays in that OMP session's room.".into()
+        } else {
+            format!(" It read:\n{text}").into()
+        };
         let note = Message {
             sender: inbox::HUB_SENDER.into(),
             text: format!(
                 "[in-doubt delivery] The owner's message {} may or may not have reached you \
                  ({reason}). It is not handed to you again as a request; later messages from room \
-                 {room} still come to you.{} It read:\n{text}",
+                 {room} still come to you.{}{read}",
                 Self::tag(room, message),
                 inbox::no_reply(self.lead.tool_answers())
             ),

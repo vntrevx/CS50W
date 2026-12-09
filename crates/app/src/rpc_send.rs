@@ -17,6 +17,10 @@ impl Session {
             link.finish_send(Some("메시지를 보낼 대화방이 바뀌었어요.".into()));
             return Ok(());
         }
+        if !link.workspace.sessions.can_send(&message.room) {
+            link.finish_send(Some("보낼 OMP 세션을 확인하지 못했어요. 세션을 다시 열어 주세요.".into()));
+            return Ok(());
+        }
         let fresh = || (link.workspace.pending.len() < PENDING_MAX).then(ops::request_id).flatten();
         let Some(request_id) = link.workspace.request_for(&message.room, &message.draft, fresh) else {
             link.finish_send(Some(if link.workspace.pending.len() >= PENDING_MAX {

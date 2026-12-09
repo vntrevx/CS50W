@@ -8,12 +8,15 @@ mod approvals;
 mod lanes;
 #[path = "rpc_send.rs"]
 mod send;
+#[path = "rpc_sessions.rs"]
+mod sessions;
 
 use super::chat::{FollowItem, Read};
 use super::workspace::{SEND_UNCERTAIN, Submission};
 use super::{Act, Cmd, End, LeadState, Link, ended};
 use crate::approvals::Request as ApprovalRequest;
 use crate::board::{Effects, Poll};
+use crate::sessions::is_session_room;
 use crate::ops::{self, Call, Page};
 use crate::socket::WebSocket;
 use futures_util::{FutureExt, SinkExt, StreamExt, select_biased};
@@ -24,6 +27,7 @@ use proto::lead::EVENTS_FOLLOW;
 use proto::{Reply, Request, Response};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use sessions::{CatalogRead, SessionRpc};
 use std::future::pending;
 
 const WATCH_ID: u64 = 1;
@@ -51,6 +55,7 @@ pub(super) async fn run(socket: WebSocket, link: &mut Link<'_>) -> End {
         call: None,
         approval: None,
         lane: None,
+        session_rpc: SessionRpc::default(),
         queue: VecDeque::new(),
         poll_timer: TimeoutFuture::new(POLL_MS),
     };
@@ -86,6 +91,7 @@ pub(super) async fn run(socket: WebSocket, link: &mut Link<'_>) -> End {
         let _ = link.workspace.lanes.expire(&flight.value);
     }
     link.workspace.lanes.disconnect();
+    SessionRpc::disconnected(link);
     link.render();
     end
 }
@@ -117,6 +123,7 @@ struct Session {
     /// Owner approvals have their own slot and never hold up a chat call.
     approval: Option<Flight<ApprovalRequest>>,
     lane: Option<Flight<crate::lane_board::LaneRequest>>,
+    session_rpc: SessionRpc,
     queue: VecDeque<Call>,
     poll_timer: TimeoutFuture,
 }
@@ -130,6 +137,9 @@ enum Next {
     CallTimeout,
     ApprovalTimeout,
     LaneTimeout,
+    SessionCatalogTimeout,
+    SessionHistoryTimeout,
+    SessionChangeTimeout,
     Poll,
 }
 
@@ -140,6 +150,8 @@ impl Session {
         }
         if let Err(end) = self.refresh_lanes(link).await { return end; }
         self.refresh_ops(link, true);
+        if let Err(end) = self.session_catalog(link, CatalogRead::Refresh).await { return end; }
+        if let Err(end) = self.session_history(link).await { return end; }
         let mut failed_read = None;
         loop {
             let next = select_biased! {
@@ -148,6 +160,9 @@ impl Session {
                 () = flight_timeout(&mut self.call).fuse() => Next::CallTimeout,
                 () = flight_timeout(&mut self.approval).fuse() => Next::ApprovalTimeout,
                 () = flight_timeout(&mut self.lane).fuse() => Next::LaneTimeout,
+                () = flight_timeout(&mut self.session_rpc.catalog).fuse() => Next::SessionCatalogTimeout,
+                () = flight_timeout(&mut self.session_rpc.history).fuse() => Next::SessionHistoryTimeout,
+                () = flight_timeout(&mut self.session_rpc.change).fuse() => Next::SessionChangeTimeout,
                 cmd = link.commands.next().fuse() => Next::Command(cmd),
                 message = self.socket.next().fuse() => Next::Incoming(message),
                 () = timeout(self.watch_timer.as_mut()).fuse() => Next::WatchTimeout,
@@ -168,21 +183,26 @@ impl Session {
                     Ok(())
                 }
                 Next::Command(Some(Cmd::Act(Act::Source(target)))) => {
-                    self.select_room(link, &target.room);
-                    self.queue.retain(|call| !matches!(call, Call::Posts { page: Page::Locate(_), .. }));
-                    let workspace = &mut link.workspace;
-                    if let Some(call) = workspace.board.locate(&workspace.messages, target) {
-                        self.queue.push_front(call);
+                    if is_session_room(&target.room) {
+                        self.show_session_source(link, &target.room).await
+                    } else {
+                        self.select_room(link, &target.room);
+                        self.queue.retain(|call| !matches!(call, Call::Posts { page: Page::Locate(_), .. }));
+                        let workspace = &mut link.workspace;
+                        if let Some(call) = workspace.board.locate(&workspace.messages, target) {
+                            self.queue.push_front(call);
+                        }
+                        workspace.update_notice();
+                        link.render();
+                        Ok(())
                     }
-                    workspace.update_notice();
-                    link.render();
-                    Ok(())
                 }
                 Next::Command(Some(Cmd::Act(act))) => {
                     self.act(link, act);
                     Ok(())
                 }
                 Next::Command(Some(Cmd::Lane(intent))) => self.lane_intent(link, intent).await,
+                Next::Command(Some(Cmd::Session(intent))) => self.session_intent(link, intent).await,
                 Next::Command(Some(Cmd::RefreshOps)) => {
                     // A result from the previous pane is not the status of this one.
                     link.workspace.board.clear_notice();
@@ -225,6 +245,19 @@ impl Session {
                 }
                 Next::ApprovalTimeout => self.approval_timeout(link).await,
                 Next::LaneTimeout => self.lane_timeout(link).await,
+                Next::SessionCatalogTimeout => {
+                    self.session_catalog_timeout(link);
+                    Ok(())
+                }
+                Next::SessionHistoryTimeout => {
+                    self.session_history_timeout(link);
+                    if self.session_rpc.history_dirty {
+                        self.session_history(link).await
+                    } else {
+                        Ok(())
+                    }
+                }
+                Next::SessionChangeTimeout => self.session_change_timeout(link).await,
                 Next::Poll => {
                     self.queue_poll(link, Poll::Posts);
                     self.queue_poll(link, Poll::Rooms);
@@ -276,10 +309,30 @@ impl Session {
 
     fn select_room(&mut self, link: &mut Link<'_>, room: &str) {
         if link.select_room(room) {
-            self.queue.retain(|call| link.workspace.board.current_post_call(call));
-            self.queue_poll(link, Poll::Posts);
-            self.queue_poll(link, Poll::Rooms);
-            self.rearm(link);
+            self.room_changed(link);
+        }
+    }
+
+    fn room_changed(&mut self, link: &Link<'_>) {
+        self.session_rpc.history = None;
+        self.session_rpc.history_dirty = false;
+        self.queue.retain(|call| link.workspace.board.current_post_call(call));
+        self.queue_poll(link, Poll::Posts);
+        self.queue_poll(link, Poll::Rooms);
+        self.rearm(link);
+    }
+
+    async fn show_session_source(&mut self, link: &mut Link<'_>, room: &str) -> Result<(), End> {
+        let id = link.workspace.sessions.catalog.as_ref().and_then(|list| {
+            list.sessions.iter().find(|entry| entry.id.is_room(room))
+        }).map(|entry| entry.id.clone());
+        if let Some(id) = id {
+            self.view_session(link, id).await
+        } else {
+            link.workspace.board.set_notice(true, "원본 OMP 세션이 목록에 없어요.".into());
+            link.workspace.update_notice();
+            link.render();
+            Ok(())
         }
     }
 
@@ -508,6 +561,14 @@ impl Session {
         if let Some(flight) = self.lane.take_if(|request| request.id == id) {
             return self.receive_lane(link, flight.value, reply).await;
         }
+        if self.session_rpc.handles(id) {
+            let reply = match reply {
+                Reply::Ok(value) => Reply::Ok(value),
+                Reply::Err(error) => Reply::Err(error),
+                Reply::Item(_) => return Ok(()),
+            };
+            return self.receive_session(link, id, reply).await;
+        }
         let reply = match reply {
             Reply::Ok(value) => Reply::Ok(value),
             Reply::Err(error) => Reply::Err(error),
@@ -523,13 +584,20 @@ impl Session {
             Reply::Item(_) => return Ok(()),
         };
         if let Some(request) = self.send.take_if(|request| request.id == id) {
+            let native = is_session_room(&request.value.room);
+            let refresh_catalog = native && matches!(&reply, Reply::Err(error) if error.code == "refused");
             link.workspace.accept_send_reply(&request.value, reply);
             super::save_pending(&link.workspace.pending);
             // The stored post and the reply are read from the room now and then quickly.
             self.queue_poll(link, Poll::Posts);
             self.rearm(link);
+            if refresh_catalog {
+                link.workspace.sessions.list_error = Some("활성 세션을 다시 확인하고 있어요.".into());
+                self.session_catalog(link, CatalogRead::Observe).await?;
+            }
             link.render();
         } else if let Some(request) = self.read.take_if(|request| request.id == id) {
+            let was_working = link.workspace.lead == LeadState::Working;
             let next = {
                 let view = &mut link.workspace;
                 let was_status = matches!(&request.value, Read::Status | Read::Verify { .. });
@@ -559,6 +627,12 @@ impl Session {
                     }
                 }
             };
+            self.observe_session_identity(link).await?;
+            if was_working && link.workspace.lead == LeadState::Ready
+                && Self::viewing_live_session(link)
+            {
+                self.session_history_changed(link).await?;
+            }
             link.render();
             if let Some(next) = next {
                 self.read(next).await?;
@@ -590,11 +664,15 @@ impl Session {
                     page,
                     draft,
                 } => {
-                    link.history
+                    let turn_ended = link.history
                         .follow(&mut link.workspace, status, page, draft)
                         .map_err(|message| End::Closed(message.into()))?;
                     // A Lead change may be this room's reply; its post is the durable copy.
                     self.queue_poll(link, Poll::Posts);
+                    self.observe_session_identity(link).await?;
+                    if turn_ended && Self::viewing_live_session(link) {
+                        self.session_history_changed(link).await?;
+                    }
                     link.render();
                     self.watch_mode = WatchMode::Native;
                 }

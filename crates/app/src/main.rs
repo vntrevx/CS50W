@@ -8,6 +8,7 @@ mod board;
 mod lane_board;
 mod link;
 mod ops;
+mod sessions;
 mod socket;
 mod transcript;
 mod ui;

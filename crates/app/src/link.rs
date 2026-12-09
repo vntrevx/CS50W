@@ -12,6 +12,7 @@ pub use workspace::{Connection, LeadState, Workspace};
 use crate::approvals::Decision;
 use crate::board::Saved;
 use crate::ops;
+use crate::sessions::{Id as SessionId, Intent as SessionIntent, is_session_room};
 use workspace::Pending;
 
 use crate::socket::WebSocket;
@@ -28,8 +29,9 @@ use web_sys::{RequestCache, RequestMode, RequestRedirect};
 use workspace::SEND_UNCERTAIN;
 
 const TOKEN_KEY: &str = "cs50w.token";
-/// The room shown last, so a reload opens it again.
+/// The last ordinary room. Actual OMP selection is private to each tab.
 const ROOM_KEY: &str = "cataly.room";
+const SESSION_KEY: &str = "cataly.omp-session";
 /// The request whose arrival was not settled, so a reload can resend it under the same ID.
 const PENDING_KEY: &str = "cataly.pending";
 const HANDSHAKE_MS: u32 = 10_000;
@@ -50,6 +52,7 @@ pub enum Cmd {
     Room(String),
     Act(Act),
     Lane(crate::lane_board::LaneIntent),
+    Session(SessionIntent),
     Ops(ops::Call),
     RefreshOps,
     RefreshApprovals,
@@ -107,6 +110,8 @@ pub(crate) async fn run(
         workspace,
         view,
         history: History::default(),
+        restore_session: None,
+        navigation_generation: 0,
     };
     link.restore_room();
     let mut origin = None;
@@ -156,7 +161,7 @@ pub(crate) async fn run(
                 continue;
             }
             Cmd::Pair(_) | Cmd::Act(_) | Cmd::RefreshApprovals | Cmd::DecideApproval { .. }
-            | Cmd::RespondForm { .. } | Cmd::Lane(_) | Cmd::Ops(_) | Cmd::RefreshOps => {
+            | Cmd::RespondForm { .. } | Cmd::Lane(_) | Cmd::Session(_) | Cmd::Ops(_) | Cmd::RefreshOps => {
                 continue;
             }
         };
@@ -215,6 +220,8 @@ struct Link<'a> {
     workspace: Workspace,
     view: &'a View,
     history: History,
+    restore_session: Option<SessionId>,
+    navigation_generation: u64,
 }
 
 impl Link<'_> {
@@ -230,9 +237,12 @@ impl Link<'_> {
     /// Restore the tab's unresolved request identities without restoring or storing file bytes.
     fn restore_room(&mut self) {
         let saved = storage().and_then(|s| s.get_item(ROOM_KEY).ok().flatten());
-        if let Some(room) = saved.filter(|room| ops::valid_room(room)) {
+        if let Some(room) = saved.filter(|room| !is_session_room(room) && ops::valid_room(room)) {
             self.workspace.board.room = room;
         }
+        self.restore_session = pending_storage()
+            .and_then(|s| s.get_item(SESSION_KEY).ok().flatten())
+            .and_then(|id| SessionId::try_from(id).ok());
         self.workspace.messages.set_live(!self.workspace.board.in_thread());
         self.workspace.pending = load_pending();
         self.show_pending();
@@ -268,25 +278,70 @@ impl Link<'_> {
         }
     }
 
-    /// Shows `room`; nothing of the previous room stays on screen.
+    /// Opens an ordinary room, without acting on the server's active OMP session.
     fn select_room(&mut self, room: &str) -> bool {
+        if is_session_room(room) || !ops::valid_room(room) {
+            let why = if is_session_room(room) {
+                "OMP 대화는 세션 목록에서 열어 주세요."
+            } else {
+                "대화방 이름은 영문자나 숫자로 시작하고 영문자, 숫자, . @ _ - 만 쓸 수 있어요."
+            };
+            self.workspace.board.set_notice(true, why.into());
+            self.workspace.update_notice();
+            self.render();
+            return false;
+        }
+        self.navigation_generation = self.navigation_generation.wrapping_add(1);
+        self.remember_session(None);
+        self.workspace.sessions.select(None);
+        if let Some(storage) = storage() {
+            drop(storage.set_item(ROOM_KEY, room));
+        }
+        self.show_room(room)
+    }
+
+    /// Shows a verified catalog entry; this changes only this tab.
+    fn select_session(&mut self, id: SessionId) -> bool {
+        let room = id.room();
+        self.navigation_generation = self.navigation_generation.wrapping_add(1);
+        self.remember_session(Some(&id));
+        self.workspace.sessions.select(Some(id));
+        self.show_room(&room)
+    }
+
+    fn forget_session_view(&mut self) {
+        let room = storage().and_then(|s| s.get_item(ROOM_KEY).ok().flatten())
+            .filter(|room| !is_session_room(room) && ops::valid_room(room));
+        self.select_room(room.as_deref().unwrap_or(ops::HOME));
+    }
+
+    fn remember_session(&mut self, id: Option<&SessionId>) {
+        self.restore_session = None;
+        if let Some(storage) = pending_storage() {
+            match id {
+                Some(id) => drop(storage.set_item(SESSION_KEY, id.as_str())),
+                None => drop(storage.remove_item(SESSION_KEY)),
+            }
+        }
+    }
+
+    fn show_room(&mut self, room: &str) -> bool {
         // The preview belongs to the room it was proven for.
         self.history.end_preview(&mut self.workspace);
         let changed = self.workspace.board.select_room(&mut self.workspace.messages, room);
         if changed {
-            if let Some(storage) = storage() {
-                drop(storage.set_item(ROOM_KEY, room));
-            }
             self.show_pending();
-        } else if !ops::valid_room(room) {
-            self.workspace.board.set_notice(
-                true,
-                "대화방 이름은 영문자나 숫자로 시작하고 영문자, 숫자, . @ _ - 만 쓸 수 있어요."
-                    .into(),
-            );
+            self.workspace.update_notice();
+            self.render();
+            if self.workspace.sessions.selected.is_some()
+                && let Some(pending) = self.workspace.pending.iter().rev()
+                    .find(|pending| pending.room == self.workspace.board.room)
+            {
+                self.view.restore_draft(&pending.draft);
+            }
+        } else {
+            self.render();
         }
-        self.workspace.update_notice();
-        self.render();
         changed
     }
 
@@ -321,6 +376,9 @@ impl Link<'_> {
 
     /// Starts a workspace without a session; `connection` is `Unpaired` or `Checking`.
     fn reset(&mut self, connection: Connection, notice: Option<String>) {
+        if self.workspace.sessions.selected.is_some() || self.restore_session.is_some() {
+            self.forget_session_view();
+        }
         let view = &mut self.workspace;
         let mut fresh = Workspace::new(false);
         fresh.connection = connection;
@@ -410,7 +468,7 @@ impl Link<'_> {
                         Some(Cmd::Forget) => return Err(End::Command(Cmd::Forget)),
                         Some(Cmd::Pair(_) | Cmd::Reconnect | Cmd::Act(_)
                             | Cmd::RefreshApprovals | Cmd::DecideApproval { .. } | Cmd::RespondForm { .. }
-                            | Cmd::Lane(_) | Cmd::Ops(_) | Cmd::RefreshOps) => {}
+                            | Cmd::Lane(_) | Cmd::Session(_) | Cmd::Ops(_) | Cmd::RefreshOps) => {}
                         None => return Err(End::Quit),
                     },
                 }

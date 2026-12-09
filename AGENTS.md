@@ -9,3 +9,23 @@
 3. **같은 조건에서 전후를 측정한다.** 대표 입력, 동시성, 타깃 CPU/OS, 릴리스 빌드, 콜드·웜 상태를 명시한다. 관련 경로에서 p50/p95/p99 응답 지연, 시작 시간, 처리량, 유휴·최고 RSS, 요청당 할당·복사량을 기준선과 비교한다. 게이트가 더한 시간은 OMP·모델 응답 시간과 분리한다. 측정하지 않은 개선을 주장하지 않는다.
 4. **C·어셈블리어는 비용 대비 이득이 검증될 때 채택한다.** 순수 Rust 개선안을 먼저 비교하고, 언어 경계 호출·복사 비용까지 포함한 전체 경로에서 재현 가능한 개선이 있어야 한다. CPU별 SIMD나 어셈블리 최적화에는 기능 감지와 이식 가능한 Rust 경로를 둔다.
 5. **저수준 코드는 격리하고 검증한다.** 소유권과 버퍼 길이·정렬을 명시한 작은 ABI 경계를 두고, 정상·경계 입력에서 Rust 기준 구현과 결과가 같은지 검사한다. 플랫폼별 회귀 검사와 해당 언어에 맞는 메모리 검사를 수행한다. 기존 워크스페이스의 `unsafe_code = "forbid"`를 느슨하게 풀지 않는다. FFI나 인라인 어셈블리가 별도 예외를 필요로 하면 이유·범위·검증을 독립된 설계 결정으로 검토한다.
+
+# 라이브 Discord 허브를 건드리지 않는다
+
+이 머신에서는 Discord 허브(`~/.local/bin/cataly hub`)가 `cataly.service`로 항상 돌고 있다. 웹 빌드를 시험할 때 아래를 바꾸지 않는다. 바꾸면 Discord가 답하지 않는다.
+
+- `~/.config/systemd/user/cataly.service`와 `cataly.service.d/` 드롭인
+- `~/.config/cataly/`(`config migrate --write` 포함), `~/.local/state/cataly/`, 기본 허브 소켓 `$XDG_RUNTIME_DIR/cataly/hub.sock`
+- `~/.omp/agent/extensions/cataly.ts` 링크
+
+웹 허브와 `cataly` 명령(setup, status, doctor 등)은 `scripts/dev-profile`로 실행한다. 설정·상태·소켓·OMP 브리지 링크가 `~/.local/share/cataly-dev`의 개발 프로필로 분리되고 포트는 7778 대신 7779 같은 다른 포트를 쓴다. 사용법은 스크립트 머리말에 있다. `cataly-discord-guard.timer`가 30초마다 위 항목을 되돌리고 `journalctl --user -t cataly-guard`에 기록하므로, 라이브 허브를 바꿔도 곧 원래대로 돌아온다.
+
+# 개인 세션 데이터를 저장소에 올리지 않는다
+
+OMP·Cataly 세션은 소유자의 개인 대화다. 커밋·푸시·PR·CI 산출물에 아래를 넣지 않는다.
+
+- 대화 파일(`*.jsonl`)과 그 잠금·산출물 폴더: `~/.omp/agent/sessions/`, `~/.local/state/cataly/sessions/`, `~/.local/share/cataly-dev/state/`
+- 실제 세션 ID·제목·대화 내용, 홈 경로가 들어간 로그·스크린샷·DB(`cataly.db`)
+- 토큰·비밀 값과 `~/.config/cataly/secrets/`
+
+테스트 고정 자료는 합성 ID와 임시 폴더로 만든다. 커밋하기 전에 변경분에 실제 세션 ID, `/home/` 경로, `.jsonl` 파일이 없는지 확인한다. `.gitignore`가 `*.jsonl`을 막지만 이 확인을 대신하지 않는다.

@@ -13,6 +13,7 @@ impl View {
         self.bind_lanes(&sender)?;
         self.bind_ops(&sender)?;
         self.bind_calls(&sender)?;
+        self.bind_sessions(&sender)?;
         self.on(&self.rooms, "click", &sender, Self::room_click)?;
         self.on(&self.room_form, "submit", &sender, Self::room_submit)?;
         self.on(&self.older, "click", &sender, Self::older_click)?;

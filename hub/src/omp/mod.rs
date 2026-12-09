@@ -2,6 +2,7 @@
 //! usage and lease readers. The probe result is cached here, shown by health and `status`, re-taken
 //! when the configured executable changes on disk, and retried by itself after a failure.
 
+pub(crate) mod catalog;
 pub(crate) mod extension;
 pub(crate) mod launch;
 pub(crate) mod probe;
@@ -78,9 +79,9 @@ pub(crate) fn child_env() -> Vec<(&'static str, String)> {
 }
 
 fn child_env_with(lookup: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
-    let mut env = Vec::with_capacity(6);
+    let mut env = Vec::with_capacity(8);
     env.push(("PI_NOTIFICATIONS", "off".to_string()));
-    for key in ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR"] {
+    for key in ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE"] {
         if let Some(value) = lookup(key) {
             env.push((key, value));
         }
@@ -250,7 +251,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn launched_omp_child_keeps_absolute_xdg_homes() {
+    async fn launched_omp_child_keeps_profile_and_absolute_xdg_homes() {
         use crate::sys::command::{KILL_GRACE, Output, Spec, run};
 
         let values = child_env_with(|key| {
@@ -260,6 +261,8 @@ mod tests {
                 "XDG_DATA_HOME" => Some("/h/data"),
                 "PI_CODING_AGENT_DIR" => Some("/h/agent"),
                 "PI_CONFIG_DIR" => Some("relative-pi-config"),
+                "OMP_PROFILE" => Some("chosen"),
+                "PI_PROFILE" => Some("legacy"),
                 "XDG_CACHE_HOME" | "XDG_RUNTIME_DIR" | "CATALY_TEST_SECRET" => Some("not-passed"),
                 _ => None,
             }
@@ -270,7 +273,7 @@ mod tests {
         let argv = [
             "/bin/sh".to_string(),
             "-c".into(),
-            r#"printf '%s\n' "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$PI_CODING_AGENT_DIR" "$PI_CONFIG_DIR" "$PI_NOTIFICATIONS" "${XDG_CACHE_HOME-unset}" "${XDG_RUNTIME_DIR-unset}" "${CATALY_TEST_SECRET-unset}""#.into(),
+            r#"printf '%s\n' "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$PI_CODING_AGENT_DIR" "$PI_CONFIG_DIR" "$OMP_PROFILE" "$PI_PROFILE" "$PI_NOTIFICATIONS" "${XDG_CACHE_HOME-unset}" "${XDG_RUNTIME_DIR-unset}" "${CATALY_TEST_SECRET-unset}""#.into(),
         ];
         let done = run(&Spec {
             argv: &argv,
@@ -286,7 +289,7 @@ mod tests {
         assert!(done.success(), "{done:?}");
         assert_eq!(
             done.stdout,
-            b"/h/config home\n/h/state\n/h/data\n/h/agent\nrelative-pi-config\noff\nunset\nunset\nunset\n"
+            b"/h/config home\n/h/state\n/h/data\n/h/agent\nrelative-pi-config\nchosen\nlegacy\noff\nunset\nunset\nunset\n"
         );
     }
 

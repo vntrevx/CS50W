@@ -3,3 +3,5 @@
 /integrated/upstream
 /integrated/target
 /hub/target
+# OMP and Cataly conversation files are the owner's private data (AGENTS.md).
+*.jsonl

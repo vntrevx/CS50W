@@ -76,7 +76,7 @@ impl Browser {
     }
 
     /// A live Lead stream item reaching the last event, with `draft` as the hub sent it.
-    fn follow(&mut self, last: u64, events: &Value, draft: Option<Value>) -> Result<(), Box<dyn Error>> {
+    fn follow(&mut self, last: u64, events: &Value, draft: Option<Value>) -> Result<bool, Box<dyn Error>> {
         let mut item = json!({
             "status": {"phase": "live", "session": {
                 "handle": "lead", "session_id": "chat", "view": 1,
@@ -90,8 +90,7 @@ impl Browser {
         let FollowItem::Update { status, page, draft } = serde_json::from_value(item)? else {
             return Err("expected a native status and event page".into());
         };
-        self.history.follow(&mut self.workspace, status, page, draft)?;
-        Ok(())
+        Ok(self.history.follow(&mut self.workspace, status, page, draft)?)
     }
 
     fn submit(&mut self, request_id: &str, text: &str) {
@@ -127,6 +126,17 @@ fn lead_events_alone_never_become_room_messages() -> Result<(), Box<dyn Error>> 
     let mut browser = Browser::new();
     browser.follow(1, &json!([[1, reply("an answer for some other room", None)]]), None)?;
     assert!(browser.rows().is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_live_stream_invalidates_history_only_for_newly_observed_terminal_turns() -> Result<(), Box<dyn Error>> {
+    let mut browser = Browser::new();
+    let intermediate = json!([[1, {"kind":"turn_ended","will_continue":true,"awaiting":false}]]);
+    let finished = json!([[2, {"kind":"turn_ended","will_continue":true,"awaiting":true}]]);
+    assert!(!browser.follow(1, &intermediate, None)?);
+    assert!(browser.follow(2, &finished, None)?);
+    assert!(!browser.follow(2, &finished, None)?);
     Ok(())
 }
 

@@ -25,6 +25,7 @@ mod web_lane_open;
 mod web_lanes;
 mod web_models;
 mod web_ops;
+mod web_sessions;
 
 use std::path::Path;
 use std::process::ExitCode;

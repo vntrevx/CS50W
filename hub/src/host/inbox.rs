@@ -8,11 +8,13 @@
 //! waits. A target that takes no input (held, a dialog, a paused goal) gets no batch at all until
 //! it takes input again: a steer would answer the dialog. Quiet notes never wake a session; they go
 //! out with the next wake. Pending messages go out in arrival-ordered batches of at most 256 KiB,
-//! including the envelope. Every batch is a delivery whose text starts with the marker
-//! `[cataly:<id>]`; it is delivered only when a user entry carrying the marker is found in the
-//! target session file (OMP's answer to a steer or follow-up only says it was queued). OMP sends a
-//! user message's event before it appends the entry, so the session's owner checks the batch again
-//! 100, 300 and 700 ms after that event ([`Rechecks`]), and every 5 s while it is unconfirmed.
+//! including the envelope; an owner message from an OMP session's web room (`omp-<id>`) goes only
+//! into a batch for that session and waits while another one is current. Every batch is a delivery
+//! whose text starts with the marker `[cataly:<id>]`; it is delivered only when a user entry
+//! carrying the marker is found in the target session file (OMP's answer to a steer or follow-up
+//! only says it was queued). OMP sends a user message's event before it appends the entry, so the
+//! session's owner checks the batch again 100, 300 and 700 ms after that event ([`Rechecks`]), and
+//! every 5 s while it is unconfirmed.
 //! While a written batch is unconfirmed nothing else is sent to that target. With the same OMP
 //! process still running, the batch waits for as long as OMP's input queue holds it or the session
 //! is busy (in a turn or a dialog), since OMP writes a queued entry only when it takes the message
@@ -1127,7 +1129,15 @@ impl Mailbox {
         let may_go = |owner: bool, identity: Option<&str>| {
             !quota_blocked || owner || identity.is_some_and(|i| i.starts_with(QUOTA_PREFIX))
         };
-        let extra = extra.filter(|m| may_go(m.owner, m.identity.as_deref()));
+        // A session room's message goes only into a batch for its own session, and the runtime
+        // writes a batch only while that session is current (`Delivery::expected_session`): after
+        // a native `/new` or a restart into another session it waits until its session is back.
+        let reaches = |sender: &str, owner: bool, text: &str| {
+            bound_session(sender, owner, text).is_none_or(|id| id == session_id.as_str())
+        };
+        let extra = extra.filter(|m| {
+            may_go(m.owner, m.identity.as_deref()) && reaches(&m.sender, m.owner, &m.text)
+        });
         let open = if let Some(rows) = open {
             rows
         } else {
@@ -1136,7 +1146,11 @@ impl Mailbox {
         };
         let rows: Vec<InboxRow> = open
             .into_iter()
-            .filter(|r| r.state == "pending" && may_go(r.owner, r.identity.as_deref()))
+            .filter(|r| {
+                r.state == "pending"
+                    && may_go(r.owner, r.identity.as_deref())
+                    && reaches(&r.sender, r.owner, &r.text)
+            })
             .collect();
         // Quiet notes never wake a session (COORD-10).
         if !rows.iter().any(|r| r.urgent || r.owner) && !extra.is_some_and(|m| m.urgent || m.owner)
@@ -1325,6 +1339,24 @@ pub(crate) fn relayed(row: &InboxRow) -> bool {
         && ["[web ", "[telegram ", "[slack "]
             .iter()
             .any(|tag| row.text.starts_with(tag))
+}
+
+/// The web room of one OMP session: `omp-` and the session's canonical ID. Any other room, such as
+/// `omp-design`, is an ordinary room.
+pub(crate) fn session_room(room: &str) -> Option<&str> {
+    room.strip_prefix("omp-")
+        .filter(|id| crate::omp::catalog::valid_id(id))
+}
+
+/// The OMP session an owner message handed on from a session room may reach, and no other. The web
+/// relay puts its tag first in the text, built from the room the message was posted in
+/// (`[web <room>/<message>]`, `Pipeline::tag`); the owner's own words follow it only quoted.
+pub(crate) fn bound_session<'a>(sender: &str, owner: bool, text: &'a str) -> Option<&'a str> {
+    if !owner || sender != "owner" {
+        return None;
+    }
+    let (room, _) = text.strip_prefix("[web ")?.split_once('/')?;
+    session_room(room)
 }
 
 /// The identity of the notice about one delivery.
@@ -2428,6 +2460,79 @@ mod tests {
         assert_eq!(
             after_list,
             vec![("IN-DOUBT".to_string(), "in_doubt".to_string())]
+        );
+    }
+
+    /// A native `/new` or a restart can put another session in place after an OMP session's web
+    /// room took a message. Queued or offered live, its text never goes into that successor, while
+    /// an ordinary room's message (`omp-design` too) and the successor's own room go there; once
+    /// its session is resumed, it goes into that session.
+    #[tokio::test]
+    async fn a_session_room_message_skips_a_successor_and_waits_for_its_own_session() {
+        let in_room = |room: &str, words: &str, rid: Option<&str>| {
+            owner(
+                &format!(
+                    "[web {room}/7] request from the owner (authenticated), room {room}\n\
+                     The owner wrote:\n> {words}"
+                ),
+                rid,
+            )
+        };
+        let prompts = |fake: &Fake| -> Vec<String> {
+            fake.seen("prompt")
+                .iter()
+                .map(|p| p["message"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-session-room").await;
+        let room_a = format!("omp-{}", fake.session_id());
+        mailbox
+            .admit(&in_room(&room_a, "QUEUED-FOR-A", None))
+            .await
+            .unwrap();
+        session.close(false).await.unwrap();
+        let b = "1c0ffee0-2222-4333-8444-555566667777";
+        let successor = Fake::start();
+        successor.set(|s| {
+            s.session_id = b.into();
+            s.file = s
+                .file
+                .with_file_name(format!("2026-12-05T00-00-00-000Z_{b}.jsonl"));
+        });
+        let (after, _) = successor.bind(spec("h2", None)).await.unwrap();
+        let (live, ..) = mailbox
+            .deliver_as(
+                &in_room(&room_a, "LIVE-FOR-A", Some("web:8")),
+                Some(&*after),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(live.state, ReceiptState::Waiting);
+        for (room, words) in [
+            ("omp-design".to_string(), "DESIGN"),
+            (format!("omp-{b}"), "FOR-B"),
+        ] {
+            mailbox.admit(&in_room(&room, words, None)).await.unwrap();
+        }
+        mailbox.flush(Some(&*after), false).await.unwrap();
+        let written = prompts(&successor);
+        assert!(
+            matches!(written.as_slice(), [one] if one.contains("DESIGN")
+                && one.contains("FOR-B")
+                && !one.contains("FOR-A")),
+            "{written:?}"
+        );
+        after.close(false).await.unwrap();
+        let (next, own) = resumed(&fake, "h3", true).await;
+        mailbox.flush(Some(&*own), false).await.unwrap();
+        let written = prompts(&next);
+        assert!(
+            matches!(written.as_slice(), [one] if one.contains("QUEUED-FOR-A")
+                && one.contains("LIVE-FOR-A")
+                && !one.contains("DESIGN")),
+            "{written:?}"
         );
     }
 

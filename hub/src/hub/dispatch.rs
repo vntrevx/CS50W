@@ -291,6 +291,11 @@ const METHODS: &[Method] = &[
         needs: Needs::Owner,
         mutating: false,
     },
+    Method { name: method::WEB_SESSIONS, needs: Needs::Owner, mutating: false },
+    Method { name: method::WEB_SESSION_HISTORY, needs: Needs::Owner, mutating: false },
+    Method { name: method::WEB_SESSION_OPEN, needs: Needs::Owner, mutating: true },
+    Method { name: method::WEB_SESSION_CREATE, needs: Needs::Owner, mutating: true },
+    Method { name: method::WEB_SESSION_REMOVE, needs: Needs::Owner, mutating: true },
     Method {
         name: method::WEB_READ,
         needs: Needs::Owner,
@@ -690,6 +695,10 @@ async fn handle(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
             super::web_approvals::call(hub, name, raw).await
         }
         method::WEB_FORMS | method::WEB_FORM_RESPOND => super::web_forms::call(hub, name, raw).await,
+        method::WEB_SESSIONS | method::WEB_SESSION_HISTORY | method::WEB_SESSION_CREATE
+        | method::WEB_SESSION_OPEN | method::WEB_SESSION_REMOVE => {
+            super::web_sessions::call(hub, name, raw).await
+        }
         method::WEB_LANE_OPEN => super::web_lane_open::call(hub, raw).await,
         method::WEB_LANES | method::WEB_LANE_DETAIL | method::WEB_LANE_ACTION => {
             super::web_lanes::call(hub, name, raw).await

@@ -378,14 +378,12 @@ fn exact_checked(path: &Path, root: &Path, session: &str, folder: &Folder) -> Re
         ));
     }
     let uid = rustix::process::getuid().as_raw();
-    let parent = root.parent().map(fs::metadata).transpose()?;
-    // OMP sometimes writes group-writable files beneath its mode-0700 agent directory.
-    let write_mask =
-        if parent.is_some_and(|p| p.is_dir() && p.uid() == uid && p.mode().trailing_zeros() >= 6) {
-            0o002
-        } else {
-            0o022
-        };
+    // OMP writes group-writable sessions folders, project buckets and files beneath its mode-0700
+    // agent directory; an owner-only ancestor keeps every other user out of that whole subtree.
+    let sealed = root.ancestors().skip(1).any(|dir| {
+        fs::metadata(dir).is_ok_and(|p| p.is_dir() && p.uid() == uid && p.mode().trailing_zeros() >= 6)
+    });
+    let write_mask = if sealed { 0o002 } else { 0o022 };
     let mut dir = file.parent().map(Path::to_path_buf);
     while let Some(at) = dir {
         let info = fs::metadata(&at)?;

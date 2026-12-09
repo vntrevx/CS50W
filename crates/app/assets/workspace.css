@@ -51,7 +51,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:fo
 ::selection { color: var(--ink); background: var(--wash); }
 
 .shell { display: grid; grid-template-columns: minmax(13.75rem, 17vw) minmax(0, 1fr); height: 100dvh; background: var(--canvas); }
-.rail { background: var(--rail); border-inline-end: 1px solid var(--line); padding: 24px; }
+.rail { background: var(--rail); border-inline-end: 1px solid var(--line); padding: 24px; min-block-size: 0; overflow: auto; scrollbar-color: var(--control-line) transparent; scrollbar-width: thin; }
 .brand { display: flex; align-items: center; gap: 10px; font-size: 1.125rem; font-weight: 700; }
 .mark {
   display: grid;
@@ -77,7 +77,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:fo
   padding: 12px var(--gutter);
   border-block-end: 1px solid var(--line);
 }
-.topbar-title { font-weight: 650; }
+.topbar-title { min-inline-size: 0; font-weight: 650; overflow-wrap: anywhere; unicode-bidi: plaintext; }
 .topbar-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .connection { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 0.875rem; }
 .connection::before { content: ""; inline-size: 8px; block-size: 8px; border-radius: 50%; background: var(--control-line); }
@@ -187,6 +187,33 @@ textarea.owner-form-input { resize: vertical; }
 .room-new { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; margin-block-start: 16px; }
 .conversation:not(.has-messages) > :is(.transcript, .visually-hidden),
 .conversation.has-messages > .empty { display: none; }
+.session-rail { margin-block-start: 24px; }
+.session-rail > .workspace-label { display: block; margin: 0 0 6px; }
+.session-rail + .workspace-label { margin-block-start: 24px; }
+.session-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.session-rail .action { padding-inline: 8px; }
+.session-rail .action[aria-disabled="true"], .session-view .action[aria-disabled="true"] { color: var(--muted); cursor: not-allowed; }
+.session-status { margin: 6px 0; color: var(--muted); font-size: 0.875rem; overflow-wrap: anywhere; word-break: keep-all; }
+.session-status:empty { margin: 0; }
+.session-status[data-error] { color: var(--danger); }
+.session-list { max-block-size: min(19rem, 35dvh); overflow: auto; scrollbar-color: var(--control-line) transparent; scrollbar-width: thin; }
+.session-list > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; }
+.session-list .room { min-block-size: 44px; min-inline-size: 0; }
+.session-list .room:focus-visible { outline-offset: -2px; }
+.session-list .room[aria-disabled="true"] { cursor: not-allowed; }
+.session-list .session-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: plaintext; }
+.session-list .session-meta { display: block; color: var(--muted); font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: plaintext; }
+.session-list .session-row-menu { inline-size: auto; font-size: 0.875rem; }
+.conversation[data-omp-session] { display: block; }
+.conversation[data-omp-session] > :is(.transcript, .older-row, .empty, .visually-hidden) { display: none; }
+.session-view .transcript { padding: 0; margin-block-start: 24px; }
+.session-view .transcript:empty { margin: 0; }
+.session-view .message-text { unicode-bidi: plaintext; }
+.session-history-header { position: sticky; inset-block-start: 0; z-index: 1; padding-block: 8px; background: var(--canvas); }
+.session-history-header h1 { margin: 0 0 8px; font-size: 1.25rem; }
+.session-target { margin: 0; font-weight: 650; overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.session-dialog .session-danger { color: var(--danger); }
+#session-more:not([hidden]) { margin-block-start: 8px; }
 .content { width: min(100%, var(--measure)); margin-inline: auto; padding: 32px var(--gutter); }
 .empty { display: grid; align-content: center; min-block-size: 100%; }
 .hero-label { color: var(--accent); font-size: 0.875rem; font-weight: 650; margin: 0 0 12px; }
@@ -287,10 +314,17 @@ textarea.owner-form-input { resize: vertical; }
 
 @media (max-width: 56rem) {
   .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
-  .rail { padding: 10px var(--gutter); border-inline-end: 0; border-block-end: 1px solid var(--line); }
+  .rail { max-block-size: 42dvh; padding: 10px var(--gutter); border-inline-end: 0; border-block-end: 1px solid var(--line); }
   .workspace-label, .workspace-note { display: none; }
+  .session-rail { margin-block-start: 12px; }
+  .session-list { max-block-size: 7rem; }
   .mark { inline-size: 32px; block-size: 32px; }
   .topbar { min-block-size: 56px; }
+}
+
+@media (max-width: 56rem) and (max-height: 42rem) {
+  .rail { max-block-size: 25dvh; }
+  .session-history-header { position: static; }
 }
 
 @media (max-width: 24rem) {

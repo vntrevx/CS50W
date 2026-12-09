@@ -550,3 +550,62 @@ fn an_old_conversations_two_transcripts_do_not_hold_the_current_lead() {
     assert_eq!(current.row.unwrap().handle, "b");
     assert!(reads.lead_target(Some("A")).unwrap().hold.is_some());
 }
+
+#[test]
+fn sidebar_binding_compares_the_durable_selection_and_never_replaces_it_on_failure() {
+    let mut db = database();
+    attempt(&mut db, "first", "fresh", 1);
+    bind(&mut db, "first", "A", 2);
+    attempt(&mut db, "replacement", "resume", 3);
+    let change = SessionUpdate {
+        handle: "replacement".into(),
+        state: Some("stopped".into()),
+        session_id: Some("B".into()),
+        session_file: Some("/sessions/B.jsonl".into()),
+        ..SessionUpdate::default()
+    };
+    let tx = db.transaction().unwrap();
+    assert!(bound_exact(&tx, &change, None, 4).is_err(), "a stale empty selection must not win");
+    tx.rollback().unwrap();
+    let mut reads = Reads(db);
+    let selected = reads.lead_target(None).unwrap();
+    assert_eq!(selected.row.unwrap().session_id.as_deref(), Some("A"));
+    assert!(reads.lead_target(Some("B")).unwrap().row.is_none());
+
+    let tx = reads.0.transaction().unwrap();
+    bound_exact(&tx, &change, Some("A"), 5).unwrap();
+    tx.commit().unwrap();
+    let selected = reads.lead_target(None).unwrap();
+    assert!(selected.exact);
+    assert_eq!(selected.row.unwrap().session_id.as_deref(), Some("B"));
+    assert_eq!(
+        reads.lead_target(Some("A")).unwrap().row.unwrap().session_file.as_deref(),
+        Some("/sessions/A.jsonl")
+    );
+
+    // Switching back to A is another exact launch of the same identity under a new handle; its
+    // stale-expected counterpart still cannot advance the anchor.
+    attempt(&mut reads.0, "back", "resume", 6);
+    let back = SessionUpdate {
+        handle: "back".into(),
+        state: Some("stopped".into()),
+        session_id: Some("A".into()),
+        session_file: Some("/sessions/A.jsonl".into()),
+        ..SessionUpdate::default()
+    };
+    let tx = reads.0.transaction().unwrap();
+    assert!(bound_exact(&tx, &back, Some("A"), 7).is_err());
+    tx.rollback().unwrap();
+    let tx = reads.0.transaction().unwrap();
+    bound_exact(&tx, &back, Some("B"), 8).unwrap();
+    tx.commit().unwrap();
+    let selected = reads.lead_target(None).unwrap();
+    assert!(selected.exact);
+    let row = selected.row.unwrap();
+    assert_eq!(row.session_id.as_deref(), Some("A"));
+    assert_eq!(row.session_file.as_deref(), Some("/sessions/A.jsonl"));
+    assert_eq!(
+        reads.lead_target(Some("B")).unwrap().row.unwrap().session_id.as_deref(),
+        Some("B")
+    );
+}

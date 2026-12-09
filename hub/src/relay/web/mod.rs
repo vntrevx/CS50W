@@ -366,7 +366,12 @@ impl Web {
         raw: &Value,
     ) -> Result<Value, WebError> {
         match name {
-            method::WEB_SEND => self.send(raw).await,
+            method::WEB_SEND => {
+                let room = raw["room"].as_str().ok_or_else(|| WebError::bad("expected a room"))?;
+                lead.with_web_send(room, async || self.send(raw).await)
+                    .await
+                    .map_err(WebError::refused)?
+            }
             method::WEB_POSTS => self.posts(params(raw)?).await,
             method::WEB_ROOMS => {
                 let _: Empty = params(raw)?;

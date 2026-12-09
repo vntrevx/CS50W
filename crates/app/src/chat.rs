@@ -146,6 +146,7 @@ enum Event {
         /// The draft this final message replaces.
         draft_id: Option<u64>,
     },
+    TurnEnded { will_continue: bool, awaiting: bool },
     #[serde(other)]
     Other,
 }
@@ -215,14 +216,14 @@ impl History {
         Ok(next)
     }
 
-    /// Apply the status, event page and draft sampled together by the hub's session owner.
+    /// Apply the sampled state and report whether this page advanced through a final turn end.
     pub(super) fn follow(
         &mut self,
         workspace: &mut Workspace,
         status: StatusView,
         page: EventPage,
         draft: Option<Box<Draft>>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         if !page.events.is_empty()
             && (matches!(status.phase, Phase::Asleep)
                 || !status
@@ -239,7 +240,7 @@ impl History {
         };
         let reached = page.events.last().map(|(number, _)| *number);
         self.status(workspace, status);
-        self.append(workspace, page);
+        let turn_ended = self.append(workspace, page);
         // The hub sends a draft only with a page reaching the session's last event, where its
         // absence ends the preview. A catch-up page leaves the preview to the page that does.
         if let Some(last) = last
@@ -248,7 +249,7 @@ impl History {
             self.preview(workspace, draft.map(|draft| *draft));
         }
         workspace.update_notice();
-        Ok(())
+        Ok(turn_ended)
     }
 
     /// Remove the preview once no current page can carry it.
@@ -307,12 +308,15 @@ impl History {
 
     /// Reads the events past the cursor. Final messages only settle the preview: the room's
     /// answer post, not the event, is the message the history keeps.
-    fn append(&mut self, workspace: &mut Workspace, page: EventPage) {
+    fn append(&mut self, workspace: &mut Workspace, page: EventPage) -> bool {
+        let mut turn_ended = false;
         for (number, event) in page.events {
             if number <= self.after {
                 continue;
             }
             self.after = number;
+            turn_ended |= matches!(&event, Event::TurnEnded { will_continue: false, .. }
+                | Event::TurnEnded { awaiting: true, .. });
             if let Event::Message {
                 role,
                 text,
@@ -330,6 +334,7 @@ impl History {
                 }
             }
         }
+        turn_ended
     }
 }
 

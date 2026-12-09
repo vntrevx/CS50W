@@ -1,0 +1,51 @@
+#!/bin/sh
+# Runs a Cataly Web command in a development profile beside the live Discord hub, which owns
+# ~/.config/cataly, ~/.local/state/cataly, the cataly.service user service, the default hub socket
+# and ~/.omp/agent/extensions/cataly.ts. The profile has its own of each; everything else in the
+# config, state and data homes and in OMP's agent folder (logins, gh, models) is linked from the
+# real ones.
+#
+#   scripts/dev-profile <release>/cataly setup --lead-model provider/id --backup off --service off --approvals off
+#   scripts/dev-profile <release>/cataly-web web --local --listen 127.0.0.1:7779 --web-dir <release>/public
+#   scripts/dev-profile <release>/cataly status
+#
+# The profile's OMP bridge links the cataly.ts next to the command. CATALY_DEV_ROOT (default
+# ~/.local/share/cataly-dev) holds the profile; its hub socket is $XDG_RUNTIME_DIR/cataly-dev/hub.sock.
+set -eu
+
+[ $# -ge 1 ] || { sed -n '2,15p' "$0" >&2; exit 2; }
+root=${CATALY_DEV_ROOT:-$HOME/.local/share/cataly-dev}
+bin=$(command -v "$1") || { echo "dev-profile: $1 not found" >&2; exit 2; }
+release=$(dirname "$(realpath "$bin")")
+# The session catalog refuses state under a directory others could rename or replace.
+mkdir -p "$root"
+chmod 700 "$root"
+
+# overlay DST SRC OWN...: links every entry of SRC into DST except the OWN names, which stay the
+# profile's own.
+overlay() {
+	dst=$1 src=$2
+	shift 2
+	mkdir -p "$dst"
+	chmod 700 "$dst"
+	for entry in "$src"/* "$src"/.[!.]*; do
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		name=$(basename "$entry")
+		for own; do [ "$name" = "$own" ] && continue 2; done
+		[ -e "$dst/$name" ] || [ -L "$dst/$name" ] || ln -s "$entry" "$dst/$name"
+	done
+}
+
+overlay "$root/config" "${XDG_CONFIG_HOME:-$HOME/.config}" cataly
+overlay "$root/state" "${XDG_STATE_HOME:-$HOME/.local/state}" cataly
+overlay "$root/data" "${XDG_DATA_HOME:-$HOME/.local/share}" cataly "$(basename "$root")"
+overlay "$root/omp-agent" "${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}" extensions
+overlay "$root/omp-agent/extensions" "${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}/extensions" cataly.ts
+[ ! -f "$release/cataly.ts" ] || ln -sfn "$release/cataly.ts" "$root/omp-agent/extensions/cataly.ts"
+
+run=${XDG_RUNTIME_DIR:-/tmp}/cataly-dev
+mkdir -p "$run"
+chmod 700 "$run"
+
+XDG_CONFIG_HOME=$root/config XDG_STATE_HOME=$root/state XDG_DATA_HOME=$root/data \
+	PI_CODING_AGENT_DIR=$root/omp-agent CATALY_SOCKET=$run/hub.sock exec "$@"

@@ -17,6 +17,7 @@
 
 pub(crate) mod notice;
 pub(crate) mod ownership;
+mod sidebar;
 mod sleep;
 
 use std::collections::VecDeque;
@@ -27,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock, broadcast, watch};
 
 use super::inbox::{self, HUB_SENDER, LEAD, Listed, Mailbox, Message, Note, QUOTA_PREFIX, Receipt};
 use super::{Control, Role, Runtime, SessionEvent, Snapshot, StartError, StartSpec, Status};
@@ -285,6 +286,7 @@ struct Chosen {
     how: LeadStart,
     /// A resume's recorded runtime; a fresh session takes the configured one.
     runtime: Option<RuntimeKind>,
+    policy: sidebar::LaunchPolicy,
 }
 
 impl Chosen {
@@ -296,6 +298,7 @@ impl Chosen {
             cwd,
             how,
             runtime: None,
+            policy: sidebar::LaunchPolicy::Normal,
         }
     }
 }
@@ -515,6 +518,8 @@ pub(crate) struct Lead<R: Runtime> {
     state: Mutex<State<R::Session>>,
     changes: watch::Sender<()>,
     starting: AsyncMutex<()>,
+    /// Web acceptance shares this with sidebar changes without blocking on ordinary startup.
+    sidebar_fence: AsyncRwLock<()>,
     /// Launch attempts ended, so a start that waited for `starting` sees whether one ran meanwhile.
     launched: AtomicU64,
     startup_cancel: watch::Sender<bool>,
@@ -559,6 +564,7 @@ impl<R: Runtime> Lead<R> {
                 session: None,
             }),
             changes: watch::channel(()).0,
+            sidebar_fence: AsyncRwLock::new(()),
             starting: AsyncMutex::new(()),
             launched: AtomicU64::new(0),
             startup_cancel: watch::channel(false).0,
@@ -846,7 +852,7 @@ impl<R: Runtime> Lead<R> {
     }
 
     /// Why a start must wait now, if it must (HOST req. 89-90; DESIGN 3.4).
-    async fn admission(&self, config: &Config) -> Result<PathBuf, String> {
+    async fn admission_for(&self, config: &Config, live: usize) -> Result<PathBuf, String> {
         let report = self.env.omp.report().ok_or("OMP has not been probed yet")?;
         report.sessions()?;
         let exe = self
@@ -855,7 +861,6 @@ impl<R: Runtime> Lead<R> {
             .path()
             .ok_or("the OMP executable was not found")?;
         (self.env.bridge_link)()?;
-        let live = usize::from(self.current().is_some_and(|s| s.alive()));
         if live >= usize::try_from(config.sessions.cap).unwrap_or(usize::MAX) {
             return Err(format!(
                 "the session cap of {} is reached",
@@ -996,31 +1001,35 @@ impl<R: Runtime> Lead<R> {
             return Err("a lead is already running".into());
         }
         let config = Arc::clone(&self.env.config.borrow());
-        let Some(settings) = config.lead.clone() else {
-            return Err("no [lead] section in the config".into());
-        };
-        let exe = self.admission(&config).await?;
-        // A new session's folder: `[lead] cwd`, else the home folder, never the hub's own.
-        let default = settings
-            .cwd
-            .clone()
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-            .ok_or("no working directory: set [lead] cwd")?;
-        let default = std::fs::canonicalize(&default).map_err(|e| format!("lead cwd: {e}"))?;
-        let Chosen {
-            target,
-            expected,
-            note,
-            cwd,
-            how,
-            runtime,
-        } = match again {
+        let settings = config.lead.as_ref().ok_or("no [lead] section in the config")?;
+        let exe = self.admission_for(&config, 0).await?;
+        let default = sidebar::lead_cwd(settings)?;
+        let chosen = match again {
             Some((id, file)) => self.again(id, file, default).await?,
-            None => self.target(&settings, fresh, owner, default).await?,
+            None => self.target(settings, fresh, owner, default).await?,
         };
-        self.overlay(&config)?;
+        self.launch_chosen(&config, &exe, chosen).await?;
+        Ok(self.view().await)
+    }
+
+    /// Starts a prepared target through the same owned runtime, model and binding protocol.
+    async fn launch_chosen(
+        self: &Arc<Self>,
+        config: &Config,
+        exe: &Path,
+        chosen: Chosen,
+    ) -> Result<String, String> {
+        let _ended = Launched(&self.launched);
+        let Chosen { target, expected, note, cwd, how, runtime, policy } = chosen;
+        let mut settings = config.lead.clone().ok_or("no [lead] section in the config")?;
+        if let Some((model, thinking)) = policy.model() {
+            settings.model = model.into();
+            settings.thinking = thinking.map(str::to_owned);
+        }
+        self.overlay(config)?;
         // Last before the attempt: a refusal above never spends the recovery episode.
-        if let Some(id) = &expected
+        if !policy.explicit()
+            && let Some(id) = &expected
             && let Err(reason) = self
                 .recovery()
                 .admit(id, self.startup_cancel.subscribe())
@@ -1040,8 +1049,11 @@ impl<R: Runtime> Lead<R> {
             );
         }
         let quota = self.kept_quota().await?;
+        if policy.explicit() && quota.is_some() {
+            return Err("the Lead remains blocked by quota exhaustion".into());
+        }
         let handle = super::random_hex(8);
-        let runtime = (self.env.make)(&config, &exe, kind);
+        let runtime = (self.env.make)(config, exe, kind);
         let spec = lead_spec(handle.clone(), &settings, cwd, target, expected, quota);
         self.record_attempt(&spec, runtime.kind()).await?;
         self.set_phase(Phase::Starting, None);
@@ -1050,13 +1062,14 @@ impl<R: Runtime> Lead<R> {
             (Target::Resume(file), Some(id)) => Some((id.clone(), file.clone())),
             _ => None,
         };
+        let still_starting = self.startup_cancel.subscribe();
         let result = if self.shutting_down.load(Ordering::Acquire) {
             Err(StartError::Refused("the hub is stopping".into()))
         } else {
             let existing = spec.expected_id.clone();
             let attempt = spec.handle.clone();
             super::startup::with_notice(
-                runtime.start_supervised(spec, self.startup_cancel.subscribe()),
+                runtime.start_supervised(spec, still_starting),
                 || {
                     let reason = if existing.is_some() {
                         "still starting existing session; conversation and queued input retained"
@@ -1068,20 +1081,42 @@ impl<R: Runtime> Lead<R> {
                         Emit::new(EventKind::LeadNotStarted, Severity::Warning, true, "lead")
                             .with("reason", reason),
                     );
-                    self.notices.send(notice::Notice::Slow {
-                        handle: attempt,
-                        session: existing,
-                    });
+                    if !policy.explicit() {
+                        self.notices.send(notice::Notice::Slow {
+                            handle: attempt,
+                            session: existing,
+                        });
+                    }
                 },
             )
             .await
         };
         match result {
-            Ok((session, started)) => {
-                self.bound(handle, session, &started, how, note).await?;
-                Ok(self.view().await)
+            Ok((session, started)) if policy.exact() && (started.held.is_some() || !session.alive()) => {
+                let detail = started.held.as_deref().unwrap_or("the OMP session exited before binding");
+                let cleanup = match session.close(true).await {
+                    Ok(record) => record.cleanup,
+                    Err(error) => {
+                        log::warn("unbound Lead cleanup failed", &[("error", &error)]);
+                        super::startup::Cleanup::Unknown
+                    }
+                };
+                let error = StartError::Startup {
+                    stage: super::startup::StartupStage::Binding,
+                    outcome: super::startup::StartupOutcome::Rejected,
+                    cleanup,
+                    detail: detail.into(),
+                };
+                Err(self.not_started(handle, &error, None, policy.explicit()).await)
             }
-            Err(e) => Err(self.not_started(handle, &e, retry).await),
+            Ok((session, started)) => {
+                self.bound(handle, session, &started, how, note, &policy).await?;
+                Ok(started.session_id)
+            }
+            Err(e) => {
+                let retry = if policy.explicit() { None } else { retry };
+                Err(self.not_started(handle, &e, retry, policy.explicit()).await)
+            }
         }
     }
 
@@ -1158,12 +1193,7 @@ impl<R: Runtime> Lead<R> {
             Some(id) => self.lease(id).await,
             None => Lease::Unknown,
         };
-        // Both levels owner-only: the resume check tolerates OMP's group-writable files only below a
-        // 0700 parent (`omp::transcript::exact`).
-        let sessions = self.env.state_dir.join("sessions");
-        crate::sys::fs::ensure_private_dir(&sessions).map_err(|e| e.to_string())?;
-        let dir = sessions.join("lead");
-        crate::sys::fs::ensure_private_dir(&dir).map_err(|e| e.to_string())?;
+        let dir = self.session_dir()?;
         match plan(last.as_ref(), settings.session_id.as_deref(), fresh, lease) {
             Plan::Refuse(reason) => {
                 self.set_phase(Phase::Held, Some(reason.clone()));
@@ -1183,17 +1213,35 @@ impl<R: Runtime> Lead<R> {
                 note,
                 runtime,
             } => {
-                let verified = transcript::verify_exact(
-                    file.clone(),
-                    dir.clone(),
-                    id.clone(),
-                    Folder::Recorded(
-                        last.as_ref()
-                            .map_or(default.clone(), |row| PathBuf::from(&row.cwd)),
-                    ),
-                )
-                .await;
+                let recorded = last.as_ref().map_or(default, |row| PathBuf::from(&row.cwd));
+                let (root, folder) = if selected.exact {
+                    let root = if file.starts_with(&dir) {
+                        dir
+                    } else {
+                        file.parent().ok_or("the bound transcript has no parent")?.to_path_buf()
+                    };
+                    (root, Folder::Exactly(recorded))
+                } else {
+                    (dir, Folder::Recorded(recorded))
+                };
+                let verified = transcript::verify_exact(file.clone(), root, id.clone(), folder).await;
                 let detail = match verified {
+                    Ok(saved) if selected.exact => {
+                        // A journal without a model entry has no conversation model to restore;
+                        // the configured Lead model then applies, as for any ordinary start.
+                        return Ok(Chosen {
+                            target: Target::Resume(file),
+                            expected: Some(id.clone()),
+                            note,
+                            cwd: saved.cwd,
+                            how: LeadStart::Resumed,
+                            runtime: Some(runtime),
+                            policy: sidebar::LaunchPolicy::Restore {
+                                model: saved.model,
+                                expected: id,
+                            },
+                        });
+                    }
                     Ok(saved) => {
                         return Ok(Chosen {
                             target: Target::Resume(file),
@@ -1202,6 +1250,7 @@ impl<R: Runtime> Lead<R> {
                             cwd: saved.cwd,
                             how: LeadStart::Resumed,
                             runtime: Some(runtime),
+                            policy: sidebar::LaunchPolicy::Normal,
                         });
                     }
                     Err(e) => e.to_string(),
@@ -1223,6 +1272,7 @@ impl<R: Runtime> Lead<R> {
         started: &super::Started,
         how: LeadStart,
         note: Option<String>,
+        policy: &sidebar::LaunchPolicy,
     ) -> Result<(), String> {
         let committed = async {
             let canonical = binding_file(Path::new(&started.file), how)?;
@@ -1239,6 +1289,8 @@ impl<R: Runtime> Lead<R> {
                 .store
                 .host(if started.held.is_some() {
                     HostWrite::Session(update)
+                } else if let Some(expected) = policy.expected_selection() {
+                    HostWrite::BindExactLead { update, expected }
                 } else {
                     HostWrite::BindLead(update)
                 })
@@ -1262,7 +1314,9 @@ impl<R: Runtime> Lead<R> {
                 ..SessionUpdate::default()
             })
             .await;
-            if let Err(failure) = self.recovery().end("held", Some(error.clone())).await {
+            if !policy.explicit()
+                && let Err(failure) = self.recovery().end("held", Some(error.clone())).await
+            {
                 log::warn("binding hold not persisted", &[("error", &failure)]);
             }
             let reason =
@@ -1335,6 +1389,7 @@ impl<R: Runtime> Lead<R> {
         handle: String,
         e: &StartError,
         resume: Option<(String, PathBuf)>,
+        independent: bool,
     ) -> String {
         let detail = e.to_string();
         let cause = notice::Cause::of(&detail);
@@ -1394,7 +1449,8 @@ impl<R: Runtime> Lead<R> {
             }
             return detail;
         }
-        if !e.retryable()
+        if !independent
+            && !e.retryable()
             && !self.shutting_down.load(Ordering::Acquire)
             && let Err(error) = self.recovery().end("held", Some(detail.clone())).await
         {
@@ -1445,21 +1501,38 @@ impl<R: Runtime> Lead<R> {
             selected.hold = Some(reason);
             return Ok(selected);
         }
-        if selected.provenance.as_deref()
-            == Some("two exact get_state identities and accepted model")
-            && let Some(row) = &selected.row
+        if let Err(reason) = self.check_previous_cleanup(&selected).await {
+            selected.hold = Some(reason);
+        }
+        Ok(selected)
+    }
+
+    async fn check_previous_cleanup(
+        &self,
+        selected: &crate::store::host::anchor::Selection,
+    ) -> Result<(), String> {
+        if let Some(row) = &selected.row
             && row.runtime == "headless"
+            && (selected.exact
+                || selected.provenance.as_deref()
+                    == Some("two exact get_state identities and accepted model"))
         {
             match ownership::reconcile_attempt(&self.env.state_dir, &row.handle, None).await {
                 Ok(cleanup) if cleanup.confirmed() => {}
-                evidence => {
-                    selected.hold = Some(format!(
-                        "lead process ownership is not proven terminated: {evidence:?}; conversation retained"
-                    ));
-                }
+                evidence => return Err(format!("lead process ownership is not proven terminated: {evidence:?}; conversation retained")),
             }
         }
-        Ok(selected)
+        Ok(())
+    }
+
+    fn session_dir(&self) -> Result<PathBuf, String> {
+        // Both levels owner-only: exact resume tolerates OMP's group-writable files only below
+        // a 0700 parent.
+        let sessions = self.env.state_dir.join("sessions");
+        crate::sys::fs::ensure_private_dir(&sessions).map_err(|e| e.to_string())?;
+        let dir = sessions.join("lead");
+        crate::sys::fs::ensure_private_dir(&dir).map_err(|e| e.to_string())?;
+        Ok(dir)
     }
 
     fn recovery(&self) -> super::startup::Recovery<'_> {
