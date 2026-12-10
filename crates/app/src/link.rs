@@ -41,6 +41,8 @@ const LOCAL_HEADER: &str = "X-Cataly-Local";
 /// Not a credential: the gate checks the socket's peer and Origin when a hello carries it.
 const LOCAL_MARKER: &str = "local";
 const PROBE_MS: u32 = 5_000;
+const RECONNECT_MIN_MS: u32 = 500;
+const RECONNECT_MAX_MS: u32 = 16_000;
 
 /// Browser actions; reconnecting never repeats a send.
 pub enum Cmd {
@@ -98,6 +100,33 @@ struct LocalSession {
     token: String,
 }
 
+/// Only connection attempts are retried. A dropped socket's writes are never replayed.
+struct Reconnect {
+    delay_ms: u32,
+    timer: Option<TimeoutFuture>,
+}
+
+impl Reconnect {
+    const fn new() -> Self {
+        Self { delay_ms: RECONNECT_MIN_MS, timer: None }
+    }
+
+    fn schedule(&mut self, origin: Option<Origin>, saved: bool) {
+        if origin == Some(Origin::Local) || saved {
+            self.timer = Some(TimeoutFuture::new(self.delay_ms));
+            self.delay_ms = (self.delay_ms * 2).min(RECONNECT_MAX_MS);
+        }
+    }
+
+    async fn wait(&mut self) {
+        if let Some(timer) = &mut self.timer {
+            timer.await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Asks the gate for a local session first, then falls back to a saved or entered pairing.
 pub(crate) async fn run(
     commands: Receiver<Cmd>,
@@ -115,14 +144,21 @@ pub(crate) async fn run(
     };
     link.restore_room();
     let mut origin = None;
+    let mut reconnect = Reconnect::new();
     let mut next = Some(Cmd::Reconnect);
     loop {
         let cmd = if let Some(cmd) = next.take() {
             cmd
-        } else if let Some(cmd) = link.commands.next().await {
-            cmd
         } else {
-            return;
+            let retry = reconnect.wait().fuse();
+            pin_mut!(retry);
+            select_biased! {
+                cmd = link.commands.next().fuse() => match cmd {
+                    Some(cmd) => cmd,
+                    None => return,
+                },
+                () = retry => Cmd::Reconnect,
+            }
         };
         let (candidate, pairing) = match cmd {
             Cmd::Pair(candidate)
@@ -133,12 +169,15 @@ pub(crate) async fn run(
                 (candidate, true)
             }
             Cmd::Reconnect => {
+                reconnect.timer = None;
                 let Some(candidate) = link.restore(&mut origin, token.as_deref()).await else {
+                    reconnect.schedule(origin, token.is_some());
                     continue;
                 };
                 (candidate, false)
             }
             Cmd::Forget => {
+                reconnect = Reconnect::new();
                 token = None;
                 link.reset(Connection::Unpaired, forget_token(None));
                 continue;
@@ -172,6 +211,7 @@ pub(crate) async fn run(
         link.connection(Connection::Connecting, None);
         let end = match link.connect(&candidate).await {
             Ok(socket) => {
+                reconnect = Reconnect::new();
                 link.view.voice_authenticated(&candidate);
                 // The local marker is not a credential and is fetched again on every load.
                 let notice = if pairing {
@@ -208,6 +248,7 @@ pub(crate) async fn run(
                     Connection::Unpaired
                 };
                 link.connection(state, Some(why));
+                reconnect.schedule(origin, token.is_some());
             }
             End::Command(command) => next = Some(command),
             End::Quit => return,

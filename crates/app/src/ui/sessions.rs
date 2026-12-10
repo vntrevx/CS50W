@@ -169,6 +169,9 @@ impl SessionView {
             (Some(error), _) => error,
             (None, None) if connected => "OMP 대화 기록을 불러오고 있어요.",
             (None, None) => "다시 연결한 뒤 대화 기록을 확인해 주세요.",
+            (None, Some(archive)) if archive.truncated && archive.messages.is_empty() => {
+                "웹에서 이 기록을 미리볼 수 없어요. 전체 기록은 OMP에서 확인할 수 있어요."
+            }
             (None, Some(archive)) if archive.truncated => "최근 대화만 표시돼요. 전체 기록은 OMP에서 확인할 수 있어요.",
             (None, Some(archive)) if archive.messages.is_empty() => "아직 대화 기록이 없어요.",
             (None, Some(_)) => "",

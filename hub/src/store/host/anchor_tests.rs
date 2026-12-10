@@ -417,40 +417,32 @@ fn explicit_fresh_binding_supersedes_only_older_unknown_attempt_holds() {
     assert!(reads.lead_target(None).unwrap().hold.is_some());
 }
 
-/// 0.2.6 lead start rows `(handle, id, file, cwd, mode)` in order, bound as 0.2.6 recorded them
-/// (no `lead_bindings` yet).
-fn history(db: &mut Connection, rows: &[(&str, &str, &str, &str, &str)]) {
+/// Seed `(handle, id, file, cwd, mode)` rows as 0.2.6 wrote them, before the anchor existed.
+fn upgrade_legacy(rows: &[(&str, &str, &str, &str, &str)], name: &str) -> Connection {
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::store::schema::migrate_fixture_to(&mut db, 10).unwrap();
     for (now, &(handle, id, file, cwd, mode)) in (1..).zip(rows) {
-        attempt(db, handle, mode, now);
         db.execute(
-            "UPDATE sessions SET session_id = ?2, session_file = ?3, cwd = ?4, state = 'stopped', \
-             expected_id = CASE mode WHEN 'resume' THEN ?2 END, \
-             expected_file = CASE mode WHEN 'resume' THEN ?3 END WHERE handle = ?1",
-            [handle, id, file, cwd],
+            "INSERT INTO sessions (handle, role, runtime, cwd, name, model, mode, expected_id, \
+                 expected_file, state, session_id, session_file, started_ms, updated_ms) \
+             VALUES (?1, 'lead', 'headless', ?4, 'lead', 'fake/primary', ?5, \
+                 CASE ?5 WHEN 'resume' THEN ?2 END, CASE ?5 WHEN 'resume' THEN ?3 END, \
+                 'stopped', ?2, ?3, ?6, ?6)",
+            rusqlite::params![handle, id, file, cwd, mode, now],
         )
         .unwrap();
     }
-}
-
-/// 0.2.7 migrated the 0.2.6 history (0011 and 0012, schema 12); this binary opens that store.
-/// Schema 12 has no `outbox_parts.files` (0014) and no lane run indexes (0015), so the fresh
-/// database drops them.
-fn upgrade(db: &mut Connection, name: &str) {
-    migrate_history(db);
-    db.execute_batch(
-        "ALTER TABLE outbox_parts DROP COLUMN files; DROP INDEX lanes_handle; \
-         DROP INDEX lanes_session; PRAGMA user_version = 12",
-    )
-    .unwrap();
+    // This binary opens the schema-12 store that 0.2.7 originally wrote.
+    crate::store::schema::migrate_fixture_to(&mut db, 12).unwrap();
     let backups = crate::sys::fs::tests::scratch(name);
-    crate::store::schema::migrate(db, &backups).unwrap();
+    crate::store::schema::migrate(&mut db, &backups).unwrap();
+    db
 }
 
 /// The owner's history: conversation A, then B started in `~` and resumed 11 times in `~/tmp`
 /// (same transcript, same runtime). The upgrade resumes B in `~/tmp`, and B binds again anywhere.
 #[test]
 fn an_upgrade_resumes_the_newest_binding_of_a_conversation_whose_folder_changed() {
-    let mut db = database();
     let tmp: Vec<String> = (0..11).map(|n| format!("b-tmp-{n}")).collect();
     let mut rows = vec![
         ("a", "A", "/sessions/A.jsonl", "/home/o", "fresh"),
@@ -460,8 +452,7 @@ fn an_upgrade_resumes_the_newest_binding_of_a_conversation_whose_folder_changed(
     for handle in &tmp {
         rows.push((handle.as_str(), "B", b, "/home/o/tmp", "resume"));
     }
-    history(&mut db, &rows);
-    upgrade(&mut db, "anchor-changed-cwd");
+    let db = upgrade_legacy(&rows, "anchor-changed-cwd");
     let mut reads = Reads(db);
     let current = reads.lead_target(None).unwrap();
     assert!(current.hold.is_none(), "{current:?}");
@@ -485,16 +476,14 @@ fn an_upgrade_resumes_the_newest_binding_of_a_conversation_whose_folder_changed(
 /// resume of exactly that transcript binds and lifts the hold, and the other one never binds.
 #[test]
 fn two_transcripts_for_the_anchored_id_hold_until_its_anchored_transcript_binds() {
-    let mut db = database();
-    history(
-        &mut db,
+    let db = upgrade_legacy(
         &[
             ("a", "A", "/sessions/A.jsonl", "/home/o", "fresh"),
             ("b-old", "B", "/sessions/B-copy.jsonl", "/home/o", "fresh"),
             ("b", "B", "/sessions/B.jsonl", "/home/o/tmp", "resume"),
         ],
+        "anchor-two-files",
     );
-    upgrade(&mut db, "anchor-two-files");
     let mut reads = Reads(db);
     let current = reads.lead_target(None).unwrap();
     let hold = current.hold.clone().unwrap();
@@ -534,16 +523,14 @@ fn two_transcripts_for_the_anchored_id_hold_until_its_anchored_transcript_binds(
 /// An older conversation's two transcripts never hold the current, unrelated lead.
 #[test]
 fn an_old_conversations_two_transcripts_do_not_hold_the_current_lead() {
-    let mut db = database();
-    history(
-        &mut db,
+    let db = upgrade_legacy(
         &[
             ("a", "A", "/sessions/A.jsonl", "/home/o", "fresh"),
             ("a-copy", "A", "/sessions/A-copy.jsonl", "/home/o", "fresh"),
             ("b", "B", "/sessions/B.jsonl", "/home/o", "fresh"),
         ],
+        "anchor-old-oddity",
     );
-    upgrade(&mut db, "anchor-old-oddity");
     let reads = Reads(db);
     let current = reads.lead_target(None).unwrap();
     assert!(current.hold.is_none(), "{current:?}");

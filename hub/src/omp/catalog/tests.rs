@@ -192,6 +192,40 @@ async fn an_entry_too_long_to_buffer_keeps_the_branch_and_the_turns_around_it() 
 }
 
 #[tokio::test]
+async fn a_large_journal_shows_the_selected_branch_and_never_shows_a_departed_one() {
+    let f = Fixture::new();
+    let path = journal(&f.native, NATIVE, &f.cwd, &[
+        json!({"type":"message","id":"first","parentId":null,"message":{"role":"user","content":"old question"}}),
+    ]);
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    let output = "x".repeat(1024 * 1024);
+    let mut parent = "first".to_owned();
+    for i in 0..33 {
+        let id = format!("tool-{i}");
+        writeln!(file, "{{\"type\":\"message\",\"id\":\"{id}\",\"parentId\":\"{parent}\",\"message\":{{\"role\":\"toolResult\",\"content\":\"{output}\"}}}}").unwrap();
+        parent = id;
+    }
+    for entry in [
+        json!({"type":"message","id":"chosen","parentId":parent,"message":{"role":"assistant","content":"selected answer"}}),
+        json!({"type":"message","id":"rejected","parentId":parent,"message":{"role":"assistant","content":"different answer"}}),
+        json!({"type":"model_usage","id":"tail","parentId":"rejected","activeLeafId":"chosen"}),
+    ] {
+        writeln!(file, "{entry}").unwrap();
+    }
+    let actual = serde_json::to_value(f.catalog.history(NATIVE).await.unwrap()).unwrap();
+    assert_eq!(actual, json!({"truncated":false,"messages":[
+        {"role":"user","text":"old question"},
+        {"role":"assistant","text":"selected answer"}
+    ]}));
+
+    writeln!(file, "{}", json!({
+        "type":"custom_message","id":"moved","parentId":"chosen",
+        "customType":"session-transfer","details":{"kind":"departed"}
+    })).unwrap();
+    assert_eq!(f.catalog.history(NATIVE).await.unwrap_err(), CatalogError::Unsafe);
+}
+
+#[tokio::test]
 async fn a_cursor_returns_all_rows_without_duplicates_and_history_reveals_its_cap() {
     let f = Fixture::new();
     let ids: Vec<_> = (1..=43).map(|i| format!("11111111-0000-4000-8000-{i:012x}")).collect();

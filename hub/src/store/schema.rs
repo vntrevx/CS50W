@@ -107,7 +107,11 @@ pub(crate) fn migrate(conn: &mut Connection, backup_dir: &Path) -> Result<(), St
     if current > 0 {
         backup(conn, current, backup_dir)?;
     }
-    for (index, migration) in MIGRATIONS.iter().enumerate() {
+    apply(conn, current, &MIGRATIONS)
+}
+
+fn apply(conn: &mut Connection, current: i64, migrations: &[Migration]) -> Result<(), StoreError> {
+    for (index, migration) in migrations.iter().enumerate() {
         let version = i64::try_from(index).unwrap_or(i64::MAX) + 1;
         if version <= current {
             continue;
@@ -125,6 +129,13 @@ pub(crate) fn migrate(conn: &mut Connection, backup_dir: &Path) -> Result<(), St
         tx.commit()?;
     }
     Ok(())
+}
+
+/// Build historical stores from the SQL that wrote them, not by downgrading a version number.
+#[cfg(test)]
+pub(super) fn migrate_fixture_to(conn: &mut Connection, version: usize) -> Result<(), StoreError> {
+    let current = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    apply(conn, current, &MIGRATIONS[..version])
 }
 
 fn check_reader(
@@ -220,12 +231,9 @@ mod tests {
     fn legacy_pending_parts_are_pinned_and_old_readers_are_refused() {
         let dir = scratch("schema-destinations");
         let mut conn = Connection::open(dir.join("s.db")).unwrap();
-        for migration in MIGRATIONS.iter().take(9) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
+        migrate_fixture_to(&mut conn, 9).unwrap();
         conn.execute_batch(
-            "PRAGMA user_version = 9;
-             INSERT INTO outbox_parts (relay, room, source, idx, text, nonce, state, created_ms, updated_ms)
+            "INSERT INTO outbox_parts (relay, room, source, idx, text, nonce, state, created_ms, updated_ms)
              VALUES ('discord', 'room', 'source', 0, 'one', 'n0', 'confirmed', 0, 0),
                     ('discord', 'room', 'source', 1, 'two', 'n1', 'pending', 0, 0);",
         )

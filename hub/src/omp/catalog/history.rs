@@ -13,12 +13,14 @@ use super::{CatalogError, Result};
 use super::projection::{label, project, string, visible};
 
 const HEADER_BYTES: u64 = 64 * 1024;
-const FILE_BYTES: u64 = 32 * 1024 * 1024;
+// The preview replays the whole journal (including branch selections and departure records),
+// but does not keep the full file in RAM or allow an unbounded scan.
+const FILE_BYTES: u64 = 1024 * 1024 * 1024;
 const LINE_BYTES: u64 = 4 * 1024 * 1024;
 const ENTRIES: usize = 32_768;
 const MESSAGES: usize = 96;
 const RESPONSE_BYTES: usize = 64 * 1024;
-const HISTORY_TIME: Duration = Duration::from_secs(2);
+const HISTORY_TIME: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Serialize)]
 pub(crate) struct History {
@@ -107,7 +109,7 @@ pub(super) fn read(file: &mut File, expected: &str) -> Result<History> {
         }
         let mut len = read_line(&mut reader, &mut line)?;
         let parsed = if len > LINE_BYTES {
-            let Some((parsed, rest, hidden)) = oversized(&mut reader, &line) else {
+            let Some((parsed, rest, hidden)) = oversized(&mut reader, &line, due) else {
                 return Ok(truncated());
             };
             len = len.saturating_add(rest);
@@ -178,12 +180,21 @@ impl<'de> Deserialize<'de> for Link {
 struct Counted<R> {
     inner: R,
     bytes: u64,
+    due: Instant,
 }
 
-impl<R: Read> Read for Counted<R> {
+impl<R: BufRead> Read for Counted<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.bytes = self.bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        let available = self.inner.fill_buf()?;
+        let n = buf.len().min(available.len());
+        buf[..n].copy_from_slice(&available[..n]);
+        self.inner.consume(n);
+        self.bytes += n as u64;
+        // serde_json reads one byte at a time in this path. Sample the clock only at 64 KiB
+        // intervals, so a single large tool result cannot run past the request's budget.
+        if self.bytes % (64 * 1024) == 0 && Instant::now() >= self.due {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
         Ok(n)
     }
 }
@@ -191,8 +202,8 @@ impl<R: Read> Read for Counted<R> {
 /// Parses an oversized message entry as it streams past, keeping nothing of its body: the rest of
 /// the line is skipped without being buffered. A user or assistant turn there is not shown, so it
 /// reports the history as clipped. Any other entry kind, or a torn or malformed line, is `None`.
-fn oversized(reader: &mut impl BufRead, prefix: &[u8]) -> Option<(ParsedNode, u64, bool)> {
-    let mut rest = Counted { inner: reader, bytes: 0 };
+fn oversized(reader: &mut impl BufRead, prefix: &[u8], due: Instant) -> Option<(ParsedNode, u64, bool)> {
+    let mut rest = Counted { inner: reader, bytes: 0, due };
     let source = prefix.chain(&mut rest);
     let head = Head::deserialize(&mut serde_json::Deserializer::from_reader(source)).ok()?;
     let mut end = Vec::with_capacity(1);
